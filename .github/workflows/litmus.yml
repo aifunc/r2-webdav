@@ -67,7 +67,7 @@ jobs:
       - name: Run litmus
         env:
           TESTS: basic copymove props locks
-        run: TESTS="$TESTS" litmus -k "http://127.0.0.1:${WRANGLER_PORT}/" "${TEST_USERNAME}" "${TEST_PASSWORD}"
+        run: bash scripts/run-litmus.sh "http://127.0.0.1:${WRANGLER_PORT}/" "${TEST_USERNAME}" "${TEST_PASSWORD}"
 
       - name: Print Wrangler log on failure
         if: failure()

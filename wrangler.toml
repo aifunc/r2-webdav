@@ -32,3 +32,16 @@ head_sampling_rate = 1
 
 [placement]
 mode = "smart"
+
+# Branch previews must not read or write the production bucket.
+[previews.vars]
+SIDECAR_PREFIX = ".__sidecar__"
+
+[[previews.r2_buckets]]
+binding = "bucket"
+bucket_name = "r2-webdav-preview"
+
+# Cloudflare provisions a distinct namespace for this class in each preview.
+[[previews.durable_objects.bindings]]
+name = "MUTATION_GUARD"
+class_name = "MutationGuardDurableObject"

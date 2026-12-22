@@ -454,43 +454,18 @@ function getEntityTags(resource: R2Object | null): string[] {
 	return etag === undefined ? [] : [etag];
 }
 
-function matchEtagConditions(conditions: IfHeaderStateCondition[], resource: R2Object | null): boolean {
+function matchConditionsBeforeLockCheck(conditions: IfHeaderStateCondition[], resource: R2Object | null): boolean {
 	let entityTags = getEntityTags(resource);
-	return conditions
-		.filter((condition) => condition.kind === 'etag')
-		.every((condition) =>
-			condition.negated ? !entityTags.includes(condition.value) : entityTags.includes(condition.value),
-		);
+	return conditions.every((condition) => {
+		if (condition.kind === 'etag') {
+			return condition.negated ? !entityTags.includes(condition.value) : entityTags.includes(condition.value);
+		}
+		// RFC 4918 §10.4.8: DAV:no-lock never matches, even on an unlocked resource.
+		return condition.value.toLowerCase() !== 'dav:no-lock' || condition.negated;
+	});
 }
 
-async function hasAnyLockForPath(
-	bucket: R2Bucket,
-	resourcePath: string,
-	sidecarConfig: SidecarConfig,
-): Promise<boolean> {
-	for (const candidate of getAncestorPaths(resourcePath)) {
-		let [resource, sidecarResult] = await Promise.all([
-			bucket.head(candidate),
-			readDirectorySidecarLockDetails(bucket, candidate, sidecarConfig),
-		]);
-		if (resource !== null && resource.customMetadata?.resourcetype !== '<collection />') {
-			sidecarResult = { exists: false, locks: [] };
-		}
-		let lockDetails = sidecarResult.exists
-			? filterScopedLockDetails(resourcePath, candidate, sidecarResult.locks)
-			: getScopedLockDetails(resourcePath, candidate, resource?.customMetadata);
-		if (lockDetails.length > 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
-async function evaluateIfHeaderConditions(
-	request: Request,
-	bucket: R2Bucket,
-	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
-): Promise<boolean | null> {
+async function evaluateIfHeaderConditions(request: Request, bucket: R2Bucket): Promise<boolean | null> {
 	let ifHeader = request.headers.get('If');
 	if (ifHeader === null || ifHeader.trim() === '') {
 		return null;
@@ -513,19 +488,7 @@ async function evaluateIfHeaderConditions(
 	for (const { conditions, tagPath } of conditionLists) {
 		let conditionPath = tagPath === null ? requestPath : tagPath;
 		let resource = conditionPath === requestPath ? requestResource : await bucket.head(conditionPath);
-		let hasNoLockCondition = conditions.some(
-			(condition) => condition.kind === 'token' && condition.value.trim().toLowerCase() === 'dav:no-lock',
-		);
-		let locked = hasNoLockCondition ? await hasAnyLockForPath(bucket, conditionPath, sidecarConfig) : false;
-		// DAV:no-lock 是特殊状态 token：未锁资源上 `<DAV:no-lock>` 为真，
-		// `Not <DAV:no-lock>` 为假；资源被任何锁覆盖时相反。
-		let noLockMatches = conditions.every((condition) => {
-			if (condition.kind !== 'token' || condition.value.trim().toLowerCase() !== 'dav:no-lock') {
-				return true;
-			}
-			return condition.negated ? locked : !locked;
-		});
-		if (noLockMatches && matchEtagConditions(conditions, resource)) {
+		if (matchConditionsBeforeLockCheck(conditions, resource)) {
 			return true;
 		}
 	}
@@ -620,7 +583,7 @@ export function getRequestLockTokensForTarget(
 		}
 
 		let resource = tagPath === null ? requestResource : targetResource;
-		if (!matchEtagConditions(conditions, resource)) {
+		if (!matchConditionsBeforeLockCheck(conditions, resource)) {
 			continue;
 		}
 
@@ -652,7 +615,7 @@ export async function assertLockPermission(
 	options: { ignoreSharedLocksOnTarget?: boolean } = {},
 ): Promise<Response | null> {
 	let requestResource = resourcePath === '' ? null : await bucket.head(resourcePath);
-	let ifHeaderResult = await evaluateIfHeaderConditions(request, bucket, sidecarConfig);
+	let ifHeaderResult = await evaluateIfHeaderConditions(request, bucket);
 	if (ifHeaderResult === false) {
 		return createLockFailureResponse('preconditionFailed');
 	}
