@@ -13,7 +13,7 @@
 | 目录元数据存储 | 依赖 R2 里的同名目录标记对象       | 使用 sidecar 保存目录死属性和锁，避免“同名文件 + 同名文件夹”冲突                                                                    |
 | 多用户鉴权     | 仅支持单个 `USERNAME` / `PASSWORD` | 支持 `AUTH_USERS` 多行 `username:password`，并兼容旧单用户配置                                                                      |
 | 文件并发控制   | 缺少明确的版本头和条件写入支持     | 文件 `GET` / `HEAD` 返回 `ETag` / `Last-Modified`，文件 `PUT` / `DELETE` / `PROPPATCH` / `COPY` / `MOVE` 支持 `If-Unmodified-Since` |
-| 本地开发适配   | 直接依赖本机 Wrangler 配置         | `npm run dev` 使用项目级 `XDG_CONFIG_HOME` 并绑定 `0.0.0.0`，更适合 Docker 环境                                                     |
+| 本地开发适配   | 直接依赖本机 Wrangler 配置         | `npm run dev` 使用项目级 `XDG_CONFIG_HOME`，默认仅监听本机，可按需开放 Docker 访问                                                  |
 
 ## 项目结构
 
@@ -95,7 +95,7 @@ npm run test:unit
 npm run deploy
 ```
 
-`npm run dev` 会使用项目内 `XDG_CONFIG_HOME` 并绑定 `0.0.0.0`，适合 Docker 环境。开发时建议在 `.dev.vars` 中配置：
+`npm run dev` 会使用项目内 `XDG_CONFIG_HOME`，默认仅监听 `127.0.0.1`。容器内需要对外监听时，使用 `WRANGLER_DEV_IP=0.0.0.0 npm run dev`，建议将宿主端口限制为 `-p 127.0.0.1:8787:8787`。开发时建议在 `.dev.vars` 中配置：
 
 ```text
 AUTH_USERS="alice:secret-1

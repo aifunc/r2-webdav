@@ -67,7 +67,7 @@ export function getAuthorizedUsers(env: {
 	return authorizedUsers;
 }
 
-async function sha256Digest(bytes: Uint8Array): Promise<Uint8Array> {
+async function sha256Digest(bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array> {
 	return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
 }
 
