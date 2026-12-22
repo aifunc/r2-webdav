@@ -4,7 +4,7 @@ import { test } from 'node:test';
 
 import { parseDirectorySidecar, serializeDirectorySidecar, updateDirectorySidecar } from '../src/domain/directories.js';
 import { decodeResourcePath, InvalidResourcePathError } from '../src/domain/path.js';
-import { handleDelete, handleGet, handleHead, handleMkcol } from '../src/webdav/http/handlers.js';
+import { handleDelete, handleGet, handleHead, handleMkcol, handlePut } from '../src/webdav/http/handlers.js';
 import worker from '../src/app/worker.js';
 import { dispatchHandler } from '../src/app/dispatch.js';
 import {
@@ -260,7 +260,7 @@ test('LOCK XML with a foreign namespace is rejected', async () => {
 	assert.equal(response.status, 400);
 });
 
-test('DAV:no-lock conditions follow the effective lock state', async () => {
+test('DAV:no-lock is always false and Not DAV:no-lock does not authorize a write to a locked resource', async () => {
 	let proppatchBody =
 		'<propertyupdate xmlns="DAV:"><set><prop><displayname>x</displayname></prop></set></propertyupdate>';
 	let unlockedBucket = createBucket([createObject('file.txt', { bodyText: 'data' })]);
@@ -268,13 +268,13 @@ test('DAV:no-lock conditions follow the effective lock state', async () => {
 		request('PROPPATCH', 'file.txt', { If: '(<DAV:no-lock>)' }, proppatchBody),
 		unlockedBucket,
 	);
-	assert.equal(unlockedPositive.status, 207);
+	assert.equal(unlockedPositive.status, 412);
 
 	let unlockedNegative = await handleProppatch(
 		request('PROPPATCH', 'file.txt', { If: '(Not <DAV:no-lock>)' }, proppatchBody),
 		unlockedBucket,
 	);
-	assert.equal(unlockedNegative.status, 412);
+	assert.equal(unlockedNegative.status, 207);
 
 	let lockBody = '<lockinfo xmlns="DAV:"><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>';
 	let lockedBucket = createBucket([createObject('file.txt', { bodyText: 'data' })]);
@@ -292,6 +292,14 @@ test('DAV:no-lock conditions follow the effective lock state', async () => {
 		lockedBucket,
 	);
 	assert.equal(lockedNegative.status, 423);
+});
+
+test('conditional PUT with DAV:no-lock preserves an unlocked file', async () => {
+	let bucket = createBucket([createObject('file.txt', { bodyText: 'old' })]);
+	let response = await handlePut(request('PUT', 'file.txt', { If: '(<DAV:no-lock>)' }, 'new'), bucket);
+	assert.equal(response.status, 412);
+	assert.equal(bucket.objects.get('file.txt').bodyText, 'old');
+	assert.deepEqual(bucket.operations.put, []);
 });
 
 test('legacy dead property values with DAV descendants are ignored', () => {
