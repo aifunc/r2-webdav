@@ -4,10 +4,15 @@ import {
 	getDirectorySidecarKey,
 	isDirectorySidecarKey,
 	legacyMarkerToSidecar,
-	parseDirectorySidecar,
+	mergeFileMetadata,
+	parseInlineResourceSidecar,
+	parseResourceSidecar,
+	putResourceSidecar,
 	readDirectorySidecarState,
+	readFileSidecarState,
+	readResourceSidecarState,
 	readLegacyDirectoryMarker,
-	serializeDirectorySidecar,
+	stripFileMetadata,
 } from './directories';
 import { stripLockMetadata, withLockMetadata } from './locks';
 import {
@@ -18,7 +23,7 @@ import {
 	joinResourcePath,
 	trimTrailingSlash,
 } from './path';
-import type { DirectorySidecar, SidecarConfig } from '../shared/types';
+import type { DirectorySidecar, ResourceSidecar, SidecarConfig } from '../shared/types';
 
 const DIRECTORY_SIDECAR_SUFFIX = '.json';
 const LIST_RETRYABLE_ERROR_FRAGMENT = 'Unspecified error (0)';
@@ -103,7 +108,12 @@ async function* listDirectorySidecarChildren(
 	bucket: R2Bucket,
 	resourcePath: string,
 	sidecarConfig: SidecarConfig,
-): AsyncGenerator<{ resourcePath: string; sidecarKey: string }> {
+): AsyncGenerator<{
+	resourcePath: string;
+	sidecarKey: string;
+	object: R2Object;
+	sidecar: ResourceSidecar | undefined;
+}> {
 	let directorySidecarRoot = getDirectorySidecarRoot(sidecarConfig);
 	let prefix = resourcePath === '' ? directorySidecarRoot : `${directorySidecarRoot}${resourcePath}/`;
 	let cursor: string | undefined = undefined;
@@ -114,6 +124,7 @@ async function* listDirectorySidecarChildren(
 				prefix,
 				delimiter: '/',
 				cursor,
+				include: ['customMetadata'],
 			},
 			'listDirectorySidecarChildren',
 		);
@@ -123,7 +134,12 @@ async function* listDirectorySidecarChildren(
 			if (sidecarPath === null || !isDirectChildPath(resourcePath, sidecarPath)) {
 				continue;
 			}
-			yield { resourcePath: sidecarPath, sidecarKey: object.key };
+			yield {
+				resourcePath: sidecarPath,
+				sidecarKey: object.key,
+				object,
+				sidecar: parseInlineResourceSidecar(object),
+			};
 		}
 
 		if (r2Objects.truncated) {
@@ -138,7 +154,7 @@ async function hasNonInternalDescendants(
 	sidecarConfig: SidecarConfig,
 ): Promise<boolean> {
 	let prefix = getCollectionPrefix(resourcePath);
-	for await (let object of listAll(bucket, prefix, true)) {
+	for await (let object of listAll(bucket, prefix, true, [])) {
 		if (!isReservedWebdavNamespace(object.key, sidecarConfig)) {
 			return true;
 		}
@@ -153,7 +169,7 @@ async function hasSidecarDescendants(
 ): Promise<boolean> {
 	let directorySidecarRoot = getDirectorySidecarRoot(sidecarConfig);
 	let prefix = resourcePath === '' ? directorySidecarRoot : `${directorySidecarRoot}${resourcePath}/`;
-	for await (let object of listAll(bucket, prefix, true)) {
+	for await (let object of listAll(bucket, prefix, true, [])) {
 		if (isDirectorySidecarKey(object.key, sidecarConfig)) {
 			return true;
 		}
@@ -173,15 +189,25 @@ async function* listDirectorySidecarEntries(
 	bucket: R2Bucket,
 	resourcePath: string,
 	sidecarConfig: SidecarConfig,
-): AsyncGenerator<{ resourcePath: string; sidecarKey: string }> {
+): AsyncGenerator<{
+	resourcePath: string;
+	sidecarKey: string;
+	object: R2Object;
+	sidecar: ResourceSidecar | undefined;
+}> {
 	let directorySidecarRoot = getDirectorySidecarRoot(sidecarConfig);
 	let prefix = resourcePath === '' ? directorySidecarRoot : `${directorySidecarRoot}${resourcePath}`;
-	for await (let object of listAll(bucket, prefix, true)) {
+	for await (let object of listAll(bucket, prefix, true, ['customMetadata'])) {
 		let sidecarPath = parseDirectorySidecarPath(object.key, sidecarConfig);
 		if (sidecarPath === null || !isSameOrDescendantPath(resourcePath, sidecarPath)) {
 			continue;
 		}
-		yield { resourcePath: sidecarPath, sidecarKey: object.key };
+		yield {
+			resourcePath: sidecarPath,
+			sidecarKey: object.key,
+			object,
+			sidecar: parseInlineResourceSidecar(object),
+		};
 	}
 }
 
@@ -198,10 +224,10 @@ function getTransferTargetDirectoryPath(sourcePath: string, destination: string,
 async function writeDirectorySidecar(
 	bucket: R2Bucket,
 	resourcePath: string,
-	sidecar: DirectorySidecar,
+	sidecar: ResourceSidecar,
 	sidecarConfig: SidecarConfig,
 ): Promise<void> {
-	await bucket.put(getDirectorySidecarKey(resourcePath, sidecarConfig), serializeDirectorySidecar(sidecar));
+	await putResourceSidecar(bucket, getDirectorySidecarKey(resourcePath, sidecarConfig), sidecar);
 }
 
 function stripDeadProperties(metadata: Record<string, string>): Record<string, string> {
@@ -270,7 +296,12 @@ async function resolveVirtualCollection(
 	return null;
 }
 
-export async function* listAll(bucket: R2Bucket, prefix: string, isRecursive: boolean = false) {
+export async function* listAll(
+	bucket: R2Bucket,
+	prefix: string,
+	isRecursive: boolean = false,
+	include: R2ListOptions['include'] = ['httpMetadata', 'customMetadata'],
+) {
 	let cursor: string | undefined = undefined;
 	do {
 		let r2Objects = await listBucket(
@@ -279,7 +310,7 @@ export async function* listAll(bucket: R2Bucket, prefix: string, isRecursive: bo
 				prefix,
 				delimiter: isRecursive ? undefined : '/',
 				cursor,
-				include: ['httpMetadata', 'customMetadata'],
+				include,
 			},
 			'listAll',
 		);
@@ -334,7 +365,12 @@ export async function* listCollectionChildren(
 		}
 	} while (cursor !== undefined);
 
-	let sidecarChildren: { resourcePath: string; sidecarKey: string }[] = [];
+	let sidecarChildren: {
+		resourcePath: string;
+		sidecarKey: string;
+		object: R2Object;
+		sidecar: ResourceSidecar | undefined;
+	}[] = [];
 	for await (let sidecarEntry of listDirectorySidecarChildren(bucket, resourcePath, sidecarConfig)) {
 		if (isReservedWebdavNamespace(sidecarEntry.resourcePath, sidecarConfig)) {
 			continue;
@@ -342,7 +378,17 @@ export async function* listCollectionChildren(
 		sidecarChildren.push(sidecarEntry);
 	}
 	let sidecarStates = await Promise.all(
-		sidecarChildren.map((entry) => readDirectorySidecarState(bucket, entry.sidecarKey)),
+		sidecarChildren.map((entry) => {
+			if (entry.sidecar !== undefined) {
+				return {
+					exists: true,
+					sidecar: entry.sidecar,
+					etag: entry.object.etag,
+					uploaded: entry.sidecar.uploaded ?? entry.object.uploaded,
+				};
+			}
+			return readResourceSidecarState(bucket, entry.sidecarKey);
+		}),
 	);
 	for (let index = 0; index < sidecarChildren.length; index++) {
 		let sidecarEntry = sidecarChildren[index];
@@ -352,6 +398,17 @@ export async function* listCollectionChildren(
 		}
 		let sidecar = sidecarResult.sidecar;
 		let existing = entries.get(sidecarEntry.resourcePath);
+		if (sidecar?.kind === 'file') {
+			if (existing === undefined || existing.object === null || existing.isCollection) {
+				continue;
+			}
+			let customMetadata = mergeFileMetadata(existing.object.customMetadata, sidecar);
+			entries.set(sidecarEntry.resourcePath, {
+				...existing,
+				object: { ...existing.object, customMetadata } as R2Object,
+			});
+			continue;
+		}
 		if (existing?.object && existing.isCollection) {
 			let directory = sidecar ?? { kind: 'directory' };
 			let customMetadata = mergeDirectoryMetadata(existing.object.customMetadata, directory);
@@ -439,6 +496,24 @@ export async function resolveResource(
 	return null;
 }
 
+export async function withFileSidecarMetadata(
+	bucket: R2Bucket,
+	object: R2Object | null,
+	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
+): Promise<R2Object | null> {
+	if (object === null || isCollectionObject(object)) {
+		return object;
+	}
+	let state = await readFileSidecarState(bucket, getDirectorySidecarKey(object.key, sidecarConfig));
+	if (!state.exists || state.sidecar === undefined) {
+		return object;
+	}
+	return {
+		...object,
+		customMetadata: mergeFileMetadata(object.customMetadata, state.sidecar),
+	} as R2Object;
+}
+
 export async function hasCollectionResourceOrImplicit(
 	bucket: R2Bucket,
 	resourcePath: string,
@@ -451,22 +526,26 @@ export async function hasCollectionResourceOrImplicit(
 type DirectoryTransferOptions = {
 	deleteSource?: boolean;
 	includeDescendants?: boolean;
-	mapSidecar?: (sidecar: DirectorySidecar, destinationResourcePath: string) => DirectorySidecar;
+	mapSidecar?: (sidecar: ResourceSidecar, destinationResourcePath: string) => ResourceSidecar;
 };
 
 async function loadDirectorySidecarTransfer(
 	bucket: R2Bucket,
 	sourceKey: string,
 	destinationKey: string,
-	mapSidecar: (sidecar: DirectorySidecar, destinationResourcePath: string) => DirectorySidecar,
+	mapSidecar: (sidecar: ResourceSidecar, destinationResourcePath: string) => ResourceSidecar,
 	destinationResourcePath: string,
-): Promise<{ destinationKey: string; sourceKey: string; sidecar: DirectorySidecar } | null> {
-	let source = await bucket.get(sourceKey);
-	if (source === null) {
-		return null;
+	loadedSidecar?: ResourceSidecar,
+): Promise<{ destinationKey: string; sourceKey: string; sidecar: ResourceSidecar } | null> {
+	let parsed = loadedSidecar;
+	if (parsed === undefined) {
+		let source = await bucket.get(sourceKey);
+		if (source === null) {
+			return null;
+		}
+		let payload = await new Response(source.body).text();
+		parsed = parseResourceSidecar(payload);
 	}
-	let payload = await new Response(source.body).text();
-	let parsed = parseDirectorySidecar(payload);
 	if (parsed === undefined) {
 		return null;
 	}
@@ -488,9 +567,14 @@ export async function transferDirectoryResources(
 ): Promise<boolean> {
 	let includeDescendants = options.includeDescendants ?? true;
 	let deleteSource = options.deleteSource ?? false;
-	let mapSidecar = options.mapSidecar ?? ((sidecar: DirectorySidecar) => sidecar);
+	let mapSidecar = options.mapSidecar ?? ((sidecar: ResourceSidecar) => sidecar);
 
-	let sidecarEntries: { resourcePath: string; sidecarKey: string }[] = [];
+	let sidecarEntries: {
+		resourcePath: string;
+		sidecarKey: string;
+		object: R2Object;
+		sidecar: ResourceSidecar | undefined;
+	}[] = [];
 	for await (let entry of listDirectorySidecarEntries(bucket, sourcePath, sidecarConfig)) {
 		sidecarEntries.push(entry);
 	}
@@ -526,7 +610,9 @@ export async function transferDirectoryResources(
 			}
 			fileTransfers.push({
 				customMetadata: mapMetadata(
-					object,
+					sidecarPaths.has(object.key)
+						? ({ ...object, customMetadata: stripFileMetadata(object.customMetadata) } as R2Object)
+						: object,
 					getTransferTargetPath(destination, getCollectionPrefix(sourcePath), object.key),
 				),
 				httpMetadata: object.httpMetadata,
@@ -563,6 +649,7 @@ export async function transferDirectoryResources(
 				getDirectorySidecarKey(destinationResourcePath, sidecarConfig),
 				mapSidecar,
 				destinationResourcePath,
+				entry.sidecar,
 			);
 		}),
 	);
@@ -596,7 +683,7 @@ export async function transferDirectoryResources(
 			if (loadedTransfer === null) {
 				return false;
 			}
-			await bucket.put(loadedTransfer.destinationKey, serializeDirectorySidecar(loadedTransfer.sidecar));
+			await putResourceSidecar(bucket, loadedTransfer.destinationKey, loadedTransfer.sidecar);
 			writtenTargetKeys.push(loadedTransfer.destinationKey);
 			if (deleteSource) {
 				deleteKeys.push(loadedTransfer.sourceKey);

@@ -6,7 +6,7 @@ import {
 	isCollectionObject,
 	makeResourcePath,
 } from '../../domain/path';
-import { getDirectorySidecarKey, serializeDirectorySidecar } from '../../domain/directories';
+import { getDirectorySidecarKey, putResourceSidecar } from '../../domain/directories';
 import { deleteDirectorySidecars, hasCollectionResourceOrImplicit, resolveResource } from '../../domain/storage';
 import { DEFAULT_SIDECAR_CONFIG } from '../../shared/sidecar';
 import type { SidecarConfig } from '../../shared/types';
@@ -116,7 +116,7 @@ export async function handleDelete(
 		return preconditionResponse;
 	}
 	if (!resolved.isCollection) {
-		await bucket.delete(resourcePath);
+		await bucket.delete([resourcePath, getDirectorySidecarKey(resourcePath, sidecarConfig)]);
 		return noContentResponse();
 	}
 
@@ -155,9 +155,9 @@ export async function handleMkcol(
 		return createTextResponse('conflict');
 	}
 
-	await bucket.put(
-		getDirectorySidecarKey(resourcePath, sidecarConfig),
-		serializeDirectorySidecar({ kind: 'directory', uploaded: new Date() }),
-	);
+	await putResourceSidecar(bucket, getDirectorySidecarKey(resourcePath, sidecarConfig), {
+		kind: 'directory',
+		uploaded: new Date(),
+	});
 	return createdResponse(resourcePath, true);
 }

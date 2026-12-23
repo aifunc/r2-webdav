@@ -7,10 +7,14 @@ import {
 	getDirectorySidecarKey,
 	isDirectorySidecarKey,
 	parseDirectorySidecar,
+	parseResourceSidecar,
 	serializeDirectorySidecar,
+	serializeResourceSidecar,
 	readLegacyDirectoryMarker,
 	coalesceDirectoryMetadata,
 	getLegacyDirectoryMigrationPlan,
+	readResourceSidecarState,
+	SIDECAR_INLINE_METADATA_KEY,
 } from '../src/domain/directories.js';
 import { decodeResourcePath, isReservedWebdavNamespace } from '../src/domain/path.js';
 import { DEFAULT_SIDECAR_PREFIX, resolveSidecarConfig } from '../src/shared/sidecar.js';
@@ -1105,15 +1109,18 @@ test('PROPPATCH ignores stale sidecar for file paths', async () => {
 	assert.equal(response.status, 207);
 	const updatedObject = bucket.objects.get('file.txt');
 	assert.ok(updatedObject);
-	assert.equal(updatedObject.customMetadata[DEAD_PROPERTY_KEY], JSON.stringify(UPDATED_DISPLAYNAME_PROPERTY));
+	assert.equal(updatedObject.customMetadata[DEAD_PROPERTY_KEY], undefined);
 	assert.equal(response.headers.get('ETag'), '"etag"');
 	assert.equal(response.headers.get('Last-Modified'), 'Mon, 01 Jan 2024 00:00:00 GMT');
 	const sidecar = bucket.objects.get('.__sidecar__/file.txt.json');
 	assert.ok(sidecar);
-	assert.equal(sidecar.bodyText, sidecarPayload);
+	const parsed = parseResourceSidecar(sidecar.bodyText);
+	assert.ok(parsed);
+	assert.equal(parsed.kind, 'file');
+	assert.deepStrictEqual(parsed.props, { [DEAD_PROPERTY_KEY]: UPDATED_DISPLAYNAME_PROPERTY });
 	assert.equal(
 		bucket.operations.put.some((entry) => entry.key === '.__sidecar__/file.txt.json'),
-		false,
+		true,
 	);
 });
 
@@ -1625,7 +1632,7 @@ test('DELETE accepts tagged If headers that carry the active lock token', async 
 	);
 
 	assert.equal(response.status, 204);
-	assert.deepStrictEqual(bucket.operations.delete, ['file.txt']);
+	assert.deepStrictEqual(bucket.operations.delete, ['file.txt', '.__sidecar__/file.txt.json']);
 });
 
 test('DELETE accepts tagged If headers for an ancestor collection lock', async () => {
@@ -1648,7 +1655,7 @@ test('DELETE accepts tagged If headers for an ancestor collection lock', async (
 	);
 
 	assert.equal(response.status, 204);
-	assert.deepStrictEqual(bucket.operations.delete, ['docs/file.txt']);
+	assert.deepStrictEqual(bucket.operations.delete, ['docs/file.txt', '.__sidecar__/docs/file.txt.json']);
 });
 
 test('DELETE rejects tagged If headers for a different resource path', async () => {
@@ -1693,7 +1700,7 @@ test('DELETE accepts If headers that combine a lock token and a matching ETag', 
 	);
 
 	assert.equal(response.status, 204);
-	assert.deepStrictEqual(bucket.operations.delete, ['file.txt']);
+	assert.deepStrictEqual(bucket.operations.delete, ['file.txt', '.__sidecar__/file.txt.json']);
 });
 
 test('LOCK creates sidecar lock on explicit sidecar-only directory', async () => {
@@ -1832,14 +1839,20 @@ test('LOCK ignores stale sidecar for file paths', async () => {
 	assert.equal(response.status, 201);
 	const updatedObject = bucket.objects.get('file.txt');
 	assert.ok(updatedObject);
-	const objectLocks = JSON.parse(updatedObject.customMetadata.lock_records ?? '[]');
-	assert.ok(objectLocks.length > 0);
+	assert.equal(updatedObject.customMetadata.lock_records, undefined);
 	const sidecar = bucket.objects.get('.__sidecar__/file.txt.json');
 	assert.ok(sidecar);
-	assert.equal(sidecar.bodyText, sidecarPayload);
+	const parsed = parseResourceSidecar(sidecar.bodyText);
+	assert.ok(parsed);
+	assert.equal(parsed.kind, 'file');
+	assert.ok(parsed.locks?.length);
+	assert.equal(
+		parsed.locks.some((lock) => lock.token === LOCK_DETAIL_SAMPLE.token),
+		false,
+	);
 	assert.equal(
 		bucket.operations.put.some((entry) => entry.key === '.__sidecar__/file.txt.json'),
-		false,
+		true,
 	);
 });
 
@@ -1895,14 +1908,18 @@ test('UNLOCK ignores stale sidecar for file paths', async () => {
 	assert.equal(response.status, 204);
 	const updatedObject = bucket.objects.get('file.txt');
 	assert.ok(updatedObject);
-	assert.equal(updatedObject.customMetadata.lock_records, undefined);
 	const sidecar = bucket.objects.get('.__sidecar__/file.txt.json');
 	assert.ok(sidecar);
-	assert.equal(sidecar.bodyText, sidecarPayload);
+	const parsed = parseResourceSidecar(sidecar.bodyText);
+	assert.ok(parsed);
+	assert.equal(parsed.kind, 'file');
+	assert.equal(parsed.locks, undefined);
 	assert.equal(
 		bucket.operations.put.some((entry) => entry.key === '.__sidecar__/file.txt.json'),
-		false,
+		true,
 	);
+	const deleteResponse = await handleDelete(new Request('http://example.com/file.txt', { method: 'DELETE' }), bucket);
+	assert.equal(deleteResponse.status, 204);
 });
 
 test('COPY Depth 0 from implicit directory does not report success', async () => {
@@ -2423,10 +2440,15 @@ test('PROPPATCH accepts dead property values with non-DAV namespace child elemen
 	const response = await handleProppatch(request, bucket);
 
 	assert.equal(response.status, 207);
-	const metadata = bucket.objects.get('file.txt').customMetadata;
-	const stored = Object.entries(metadata).find(([key]) => key.startsWith('dead_property:'));
+	const sidecar = bucket.objects.get('.__sidecar__/file.txt.json');
+	assert.ok(sidecar);
+	const parsed = parseResourceSidecar(sidecar.bodyText);
+	assert.ok(parsed);
+	assert.equal(parsed.kind, 'file');
+	const stored = Object.entries(parsed.props ?? {}).find(([key]) => key.startsWith('dead_property:'));
 	assert.ok(stored);
-	assert.match(stored[1], /x:extra/);
+	assert.match(JSON.stringify(stored[1]), /x:extra/);
+	assert.equal(bucket.objects.get('file.txt').customMetadata[stored[0]], undefined);
 });
 
 test('PUT with the same unknown token in If and Lock-Token headers returns 412', async () => {
@@ -2443,4 +2465,216 @@ test('PUT with the same unknown token in If and Lock-Token headers returns 412',
 	const response = await handlePut(request, bucket);
 
 	assert.equal(response.status, 412);
+});
+
+test('PROPFIND merges file sidecar props and locks over legacy object metadata', async () => {
+	const legacyMetadata = {
+		[DEAD_PROPERTY_KEY]: JSON.stringify(DISPLAYNAME_PROPERTY),
+		lock_records: JSON.stringify([{ ...LOCK_DETAIL_SAMPLE, token: 'legacy-token' }]),
+	};
+	const sidecarPayload = serializeResourceSidecar({
+		kind: 'file',
+		props: { [DEAD_PROPERTY_KEY]: SIDECAR_DISPLAYNAME_PROPERTY },
+		locks: [{ ...LOCK_DETAIL_SAMPLE, token: 'sidecar-token' }],
+	});
+	const bucket = createListingBucket([
+		createObject('file.txt', { customMetadata: legacyMetadata }),
+		createObject('.__sidecar__/file.txt.json', { bodyText: sidecarPayload }),
+	]);
+	const response = await handlePropfind(
+		new Request('http://example.com/file.txt', {
+			method: 'PROPFIND',
+			headers: { Depth: '0' },
+		}),
+		bucket,
+	);
+
+	assert.equal(response.status, 207);
+	const body = await response.text();
+	assert.match(body, /<displayname[^>]*>Sidecar<\/displayname>/);
+	assert.equal(body.includes('Legacy'), false);
+	assert.match(body, /sidecar-token/);
+	assert.equal(body.includes('legacy-token'), false);
+});
+
+test('PROPFIND Depth 1 merges file sidecar props into file entries and hides sidecars', async () => {
+	const sidecarPayload = serializeResourceSidecar({
+		kind: 'file',
+		props: { [DEAD_PROPERTY_KEY]: SIDECAR_DISPLAYNAME_PROPERTY },
+	});
+	const bucket = createListingBucket([
+		createObject('docs/readme.txt', { bodyText: 'hello' }),
+		createObject('.__sidecar__/docs/readme.txt.json', { bodyText: sidecarPayload }),
+	]);
+	const response = await handlePropfind(
+		new Request('http://example.com/docs/', {
+			method: 'PROPFIND',
+			headers: { Depth: '1' },
+		}),
+		bucket,
+	);
+
+	assert.equal(response.status, 207);
+	const body = await response.text();
+	assert.match(body, /<href>\/docs\/readme\.txt<\/href>/);
+	assert.match(body, /<displayname[^>]*>Sidecar<\/displayname>/);
+	assert.equal(body.includes('.__sidecar__'), false);
+});
+
+test('COPY file keeps props in destination file sidecar and drops locks', async () => {
+	const sidecarPayload = serializeResourceSidecar({
+		kind: 'file',
+		props: { [DEAD_PROPERTY_KEY]: SIDECAR_DISPLAYNAME_PROPERTY },
+		locks: [LOCK_DETAIL_SAMPLE],
+	});
+	const bucket = createTrackingBucket([
+		createObject('source.txt', { bodyText: 'hello' }),
+		createObject('.__sidecar__/source.txt.json', { bodyText: sidecarPayload }),
+	]);
+	const response = await handleCopy(
+		new Request('http://example.com/source.txt', {
+			method: 'COPY',
+			headers: { Destination: 'http://example.com/dest.txt' },
+		}),
+		bucket,
+	);
+
+	assert.equal(response.status, 201);
+	const destinationSidecar = bucket.objects.get('.__sidecar__/dest.txt.json');
+	assert.ok(destinationSidecar);
+	const parsed = parseResourceSidecar(destinationSidecar.bodyText);
+	assert.ok(parsed);
+	assert.equal(parsed.kind, 'file');
+	assert.deepStrictEqual(parsed.props, { [DEAD_PROPERTY_KEY]: SIDECAR_DISPLAYNAME_PROPERTY });
+	assert.equal(parsed.locks, undefined);
+	assert.equal(bucket.objects.get('dest.txt').customMetadata[DEAD_PROPERTY_KEY], undefined);
+	assert.ok(bucket.objects.has('.__sidecar__/source.txt.json'));
+});
+
+test('MOVE file transfers props and lock roots in destination file sidecar and cleans source sidecar', async () => {
+	const sidecarPayload = serializeResourceSidecar({
+		kind: 'file',
+		props: { [DEAD_PROPERTY_KEY]: SIDECAR_DISPLAYNAME_PROPERTY },
+		locks: [{ ...LOCK_DETAIL_SAMPLE, token: 'file-move-token', root: '/source.txt' }],
+	});
+	const bucket = createTrackingBucket([
+		createObject('source.txt', { bodyText: 'hello' }),
+		createObject('.__sidecar__/source.txt.json', { bodyText: sidecarPayload }),
+	]);
+	const response = await handleMove(
+		new Request('http://example.com/source.txt', {
+			method: 'MOVE',
+			headers: {
+				Destination: 'http://example.com/dest.txt',
+				If: '</source.txt> (<urn:uuid:file-move-token>)',
+			},
+		}),
+		bucket,
+	);
+
+	assert.equal(response.status, 201);
+	assert.equal(bucket.objects.has('source.txt'), false);
+	assert.equal(bucket.objects.has('.__sidecar__/source.txt.json'), false);
+	const destinationSidecar = bucket.objects.get('.__sidecar__/dest.txt.json');
+	assert.ok(destinationSidecar);
+	const parsed = parseResourceSidecar(destinationSidecar.bodyText);
+	assert.ok(parsed);
+	assert.equal(parsed.kind, 'file');
+	assert.deepStrictEqual(parsed.props, { [DEAD_PROPERTY_KEY]: SIDECAR_DISPLAYNAME_PROPERTY });
+	assert.equal(parsed.locks?.length, 1);
+	assert.equal(parsed.locks[0].token, 'file-move-token');
+	assert.equal(parsed.locks[0].root, '/dest.txt');
+	assert.equal(bucket.objects.get('dest.txt').customMetadata[DEAD_PROPERTY_KEY], undefined);
+});
+
+test('DELETE file removes its file sidecar', async () => {
+	const sidecarPayload = serializeResourceSidecar({
+		kind: 'file',
+		props: { [DEAD_PROPERTY_KEY]: SIDECAR_DISPLAYNAME_PROPERTY },
+	});
+	const bucket = createTrackingBucket([
+		createObject('file.txt', { bodyText: 'hello' }),
+		createObject('.__sidecar__/file.txt.json', { bodyText: sidecarPayload }),
+	]);
+	const response = await handleDelete(new Request('http://example.com/file.txt', { method: 'DELETE' }), bucket);
+
+	assert.equal(response.status, 204);
+	assert.equal(bucket.objects.has('file.txt'), false);
+	assert.equal(bucket.objects.has('.__sidecar__/file.txt.json'), false);
+});
+
+test('PROPPATCH stores file sidecar metadata inline for list reads', async () => {
+	const bucket = createTrackingBucket([createObject('file.txt', { bodyText: 'hello' })]);
+	const request = new Request('http://example.com/file.txt', {
+		method: 'PROPPATCH',
+		headers: { 'Content-Type': 'application/xml' },
+		body: '<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><x:label xmlns:x="http://x/">Inline</x:label></D:prop></D:set></D:propertyupdate>',
+	});
+
+	const response = await handleProppatch(request, bucket);
+
+	assert.equal(response.status, 207);
+	const sidecar = bucket.objects.get('.__sidecar__/file.txt.json');
+	assert.ok(sidecar);
+	assert.ok(typeof sidecar.customMetadata[SIDECAR_INLINE_METADATA_KEY] === 'string');
+	assert.deepStrictEqual(
+		parseResourceSidecar(sidecar.customMetadata[SIDECAR_INLINE_METADATA_KEY]),
+		parseResourceSidecar(sidecar.bodyText),
+	);
+});
+
+test('PROPFIND Depth 1 reads inline sidecar metadata without fetching the sidecar body', async () => {
+	const inlineSidecar = serializeResourceSidecar({
+		kind: 'file',
+		props: { [DEAD_PROPERTY_KEY]: SIDECAR_DISPLAYNAME_PROPERTY },
+	});
+	const bucket = createListingBucket([
+		createObject('docs/readme.txt', { bodyText: 'hello' }),
+		createObject('.__sidecar__/docs/readme.txt.json', {
+			bodyText: '{invalid',
+			customMetadata: { [SIDECAR_INLINE_METADATA_KEY]: inlineSidecar },
+		}),
+	]);
+	const originalGet = bucket.get;
+	bucket.get = async (key, options) => {
+		if (key === '.__sidecar__/docs/readme.txt.json') {
+			throw new Error('inline sidecar should not be fetched');
+		}
+		return originalGet(key, options);
+	};
+
+	const response = await handlePropfind(
+		new Request('http://example.com/docs/', {
+			method: 'PROPFIND',
+			headers: { Depth: '1' },
+		}),
+		bucket,
+	);
+
+	assert.equal(response.status, 207);
+	const body = await response.text();
+	assert.match(body, /<displayname[^>]*>Sidecar<\/displayname>/);
+});
+
+test('writes oversized sidecars without inline metadata and falls back to the body', async () => {
+	const oversizedValue = 'x'.repeat(5000);
+	const bucket = createTrackingBucket([createObject('file.txt', { bodyText: 'hello' })]);
+	const request = new Request('http://example.com/file.txt', {
+		method: 'PROPPATCH',
+		headers: { 'Content-Type': 'application/xml' },
+		body: `<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:"><D:set><D:prop><x:big xmlns:x="http://x/">${oversizedValue}</x:big></D:prop></D:set></D:propertyupdate>`,
+	});
+
+	const response = await handleProppatch(request, bucket);
+
+	assert.equal(response.status, 207);
+	const sidecarKey = '.__sidecar__/file.txt.json';
+	const sidecar = bucket.objects.get(sidecarKey);
+	assert.ok(sidecar);
+	assert.ok(sidecar.bodyText.length > 4096);
+	assert.equal(sidecar.customMetadata[SIDECAR_INLINE_METADATA_KEY], undefined);
+	const state = await readResourceSidecarState(bucket, sidecarKey);
+	assert.equal(state.exists, true);
+	assert.equal(state.sidecar?.kind, 'file');
+	assert.match(JSON.stringify(state.sidecar?.props), /x{100}/);
 });

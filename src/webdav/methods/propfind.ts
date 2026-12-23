@@ -1,5 +1,10 @@
 import { getResourceHref, makeResourcePath } from '../../domain/path';
-import { listCollectionChildren, listCollectionDescendants, resolveResource } from '../../domain/storage';
+import {
+	listCollectionChildren,
+	listCollectionDescendants,
+	resolveResource,
+	withFileSidecarMetadata,
+} from '../../domain/storage';
 import { PROPFIND_MAX_ENTRIES } from '../../shared/constants';
 import { DEFAULT_SIDECAR_CONFIG } from '../../shared/sidecar';
 import type { DeadProperty, PropfindRequest } from '../../shared/types';
@@ -159,11 +164,12 @@ export async function handlePropfind(
 
 	let responses: string[] = [];
 	let isCollection = resolved.isCollection;
+	let responseObject = await withFileSidecarMetadata(bucket, resolved.object, sidecarConfig);
 	responses.push(
 		generatePropfindResponse(
 			{
 				key: resourcePath,
-				object: resolved.object,
+				object: responseObject,
 				isCollection: resolved.isCollection,
 			},
 			propfindRequest,

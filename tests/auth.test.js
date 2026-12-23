@@ -101,3 +101,17 @@ test('getAuthorizedUsers returns empty array when only USERNAME or only PASSWORD
 	assert.deepStrictEqual(getAuthorizedUsers({ USERNAME: 'bob' }), []);
 	assert.deepStrictEqual(getAuthorizedUsers({ PASSWORD: 's3cret' }), []);
 });
+
+test('worker rejects invalid credentials without a fixed delay', async () => {
+	let { default: worker } = await import('../src/app/worker.js');
+	let startedAt = performance.now();
+	let response = await worker.fetch(
+		new Request('http://webdav.local/', {
+			headers: { Authorization: `Basic ${Buffer.from('alice:wrong', 'utf8').toString('base64')}` },
+		}),
+		{ AUTH_USERS: 'alice:s3cret' },
+	);
+
+	assert.equal(response.status, 401);
+	assert.ok(performance.now() - startedAt < 500);
+});

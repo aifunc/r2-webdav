@@ -32,9 +32,11 @@ import type { DirectorySidecar, LockDetails, SidecarConfig } from '../../shared/
 import {
 	getDirectorySidecarKey,
 	legacyMarkerToSidecar,
-	readDirectorySidecarState,
 	readLegacyDirectoryMarker,
+	readLegacyFileSidecar,
+	readResourceSidecarState,
 	updateDirectorySidecar,
+	updateFileSidecar,
 } from '../../domain/directories';
 import { createTextResponse, normalizeDepthHeader, readXmlBodyWithLimit, xmlResponse } from '../responses';
 import { parseLockRequest } from '../xml';
@@ -125,7 +127,7 @@ async function acquireLock(request: Request, bucket: R2Bucket, sidecarConfig: Si
 		if (refreshTarget.sidecarKey !== null) {
 			sidecarKey = refreshTarget.sidecarKey;
 			objectLocks = [];
-			let refreshSidecarState = await readDirectorySidecarState(bucket, refreshTarget.sidecarKey);
+			let refreshSidecarState = await readResourceSidecarState(bucket, refreshTarget.sidecarKey);
 			sidecarExists = refreshSidecarState.exists;
 			sidecarLocks = refreshSidecarState.sidecar?.locks ?? [];
 			currentLocks = sidecarLocks;
@@ -226,18 +228,7 @@ async function acquireLock(request: Request, bucket: R2Bucket, sidecarConfig: Si
 			existingLock?.root ??
 			getResourceHref(resource?.key ?? resourcePath, resource ? isCollectionObject(resource) : true),
 	};
-	let updatedObjectLocks = objectLocks;
-	let updatedSidecarLocks = sidecarLocks;
-	let updatedLocks = currentLocks;
-	if (isDirectoryTarget) {
-		updatedSidecarLocks = upsertLockDetails(sidecarLocks, lockDetails, existingLock);
-		updatedLocks = updatedSidecarLocks;
-	} else {
-		updatedObjectLocks = upsertLockDetails(objectLocks, lockDetails, existingLock);
-		updatedLocks = updatedObjectLocks;
-	}
-
-	let writtenLocks = updatedLocks;
+	let writtenLocks = upsertLockDetails(currentLocks, lockDetails, existingLock);
 	if (isDirectoryTarget) {
 		if (sidecarKey === null) {
 			return createTextResponse('notFound');
@@ -279,13 +270,25 @@ async function acquireLock(request: Request, bucket: R2Bucket, sidecarConfig: Si
 		if (resource === null) {
 			return createTextResponse('notFound');
 		}
-		let updated = await rewriteStoredObject(
-			bucket,
-			resource.key,
-			withLockMetadata(getPreservedCustomMetadata(resource.customMetadata), updatedObjectLocks),
-		);
-		if (!updated) {
-			return createTextResponse('notFound');
+		let targetSidecarKey = sidecarKey ?? getDirectorySidecarKey(resourcePath, sidecarConfig);
+		let baseFileSidecar = sidecarExists ? undefined : readLegacyFileSidecar(resource.customMetadata);
+		let writeResponse = await updateFileSidecar(bucket, targetSidecarKey, (currentSidecar, currentExists) => {
+			let base =
+				currentExists && currentSidecar !== undefined ? currentSidecar : (baseFileSidecar ?? { kind: 'file' as const });
+			let locks = base.locks ?? [];
+			if (existingLock === undefined && hasLockScopeConflict(locks, requestedScope)) {
+				return createTextResponse('locked');
+			}
+			let nextLocks = upsertLockDetails(locks, lockDetails, existingLock);
+			writtenLocks = nextLocks;
+			return {
+				...base,
+				kind: 'file' as const,
+				locks: nextLocks.length > 0 ? nextLocks : undefined,
+			};
+		});
+		if (writeResponse !== null) {
+			return writeResponse;
 		}
 	}
 
@@ -339,10 +342,12 @@ async function unlockResource(request: Request, bucket: R2Bucket, sidecarConfig:
 	let lockState = await readLockState(bucket, resourcePath, sidecarConfig);
 	let resource = lockState.resource;
 	let sidecarExists = lockState.sidecarExists;
+	let isFileResource = resource !== null && !isCollectionObject(resource);
 	let isDirectoryTarget =
-		sidecarExists ||
-		isCollectionObject(resource) ||
-		(resource === null && (await hasCollectionResourceOrImplicit(bucket, resourcePath, sidecarConfig)));
+		!isFileResource &&
+		(sidecarExists ||
+			isCollectionObject(resource) ||
+			(resource === null && (await hasCollectionResourceOrImplicit(bucket, resourcePath, sidecarConfig))));
 	if (resource === null && !isDirectoryTarget) {
 		return createTextResponse('notFound');
 	}
@@ -365,18 +370,32 @@ async function unlockResource(request: Request, bucket: R2Bucket, sidecarConfig:
 	}
 
 	if (matching.sidecarKey !== null) {
-		let writeResponse = await updateDirectorySidecar(bucket, matching.sidecarKey, (currentSidecar, currentExists) => {
-			let base = currentExists ? (currentSidecar ?? { kind: 'directory' as const }) : undefined;
-			if (base === undefined) {
-				return createTextResponse('notFound');
-			}
-			let locks = base.locks ?? [];
-			if (!locks.some((lock) => lock.token === normalizedToken)) {
-				return createTextResponse('conflict');
-			}
-			let remaining = locks.filter((lock) => lock.token !== normalizedToken);
-			return { ...base, locks: remaining.length > 0 ? remaining : undefined };
-		});
+		let matchingIsFile = matching.resource !== null && !isCollectionObject(matching.resource);
+		let writeResponse = matchingIsFile
+			? await updateFileSidecar(bucket, matching.sidecarKey, (currentSidecar, currentExists) => {
+					let base = currentExists && currentSidecar !== undefined ? currentSidecar : undefined;
+					if (base === undefined) {
+						return createTextResponse('notFound');
+					}
+					let locks = base.locks ?? [];
+					if (!locks.some((lock) => lock.token === normalizedToken)) {
+						return createTextResponse('conflict');
+					}
+					let remaining = locks.filter((lock) => lock.token !== normalizedToken);
+					return { ...base, kind: 'file' as const, locks: remaining.length > 0 ? remaining : undefined };
+				})
+			: await updateDirectorySidecar(bucket, matching.sidecarKey, (currentSidecar, currentExists) => {
+					let base = currentExists ? (currentSidecar ?? { kind: 'directory' as const }) : undefined;
+					if (base === undefined) {
+						return createTextResponse('notFound');
+					}
+					let locks = base.locks ?? [];
+					if (!locks.some((lock) => lock.token === normalizedToken)) {
+						return createTextResponse('conflict');
+					}
+					let remaining = locks.filter((lock) => lock.token !== normalizedToken);
+					return { ...base, locks: remaining.length > 0 ? remaining : undefined };
+				});
 		if (writeResponse !== null) {
 			return writeResponse;
 		}
@@ -395,16 +414,39 @@ async function unlockResource(request: Request, bucket: R2Bucket, sidecarConfig:
 		if (matching.resource === null) {
 			return createTextResponse('notFound');
 		}
-		let preservedMetadata = getPreservedCustomMetadata(matching.resource.customMetadata);
-		let updatedLocks = getLockDetails(preservedMetadata).filter((lock) => lock.token !== normalizedToken);
-		let updated = await rewriteStoredObject(
-			bucket,
-			matching.resource.key,
-			withLockMetadata(preservedMetadata, updatedLocks),
-			matching.resource.httpMetadata,
-		);
-		if (!updated) {
-			return createTextResponse('notFound');
+		if (!isCollectionObject(matching.resource)) {
+			let legacySidecar = readLegacyFileSidecar(matching.resource.customMetadata);
+			let sidecarKey = getDirectorySidecarKey(matching.resource.key, sidecarConfig);
+			let writeResponse = await updateFileSidecar(bucket, sidecarKey, (currentSidecar, currentExists) => {
+				if (currentExists && currentSidecar !== undefined) {
+					return createTextResponse('conflict');
+				}
+				let locks = legacySidecar.locks ?? [];
+				if (!locks.some((lock) => lock.token === normalizedToken)) {
+					return createTextResponse('conflict');
+				}
+				let remaining = locks.filter((lock) => lock.token !== normalizedToken);
+				return {
+					...legacySidecar,
+					kind: 'file' as const,
+					locks: remaining.length > 0 ? remaining : undefined,
+				};
+			});
+			if (writeResponse !== null) {
+				return writeResponse;
+			}
+		} else {
+			let preservedMetadata = getPreservedCustomMetadata(matching.resource.customMetadata);
+			let updatedLocks = getLockDetails(preservedMetadata).filter((lock) => lock.token !== normalizedToken);
+			let updated = await rewriteStoredObject(
+				bucket,
+				matching.resource.key,
+				withLockMetadata(preservedMetadata, updatedLocks),
+				matching.resource.httpMetadata,
+			);
+			if (!updated) {
+				return createTextResponse('notFound');
+			}
 		}
 	}
 

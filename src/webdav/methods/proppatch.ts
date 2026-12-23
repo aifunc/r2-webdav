@@ -1,16 +1,19 @@
-import { assertLockPermission, getPreservedCustomMetadata, stripLockMetadata } from '../../domain/locks';
+import { assertLockPermission, stripLockMetadata } from '../../domain/locks';
 import {
 	getDirectorySidecarKey,
 	legacyMarkerToSidecar,
 	readDirectorySidecarState,
+	readFileSidecarState,
 	readLegacyDirectoryMarker,
+	readLegacyFileSidecar,
 	updateDirectorySidecar,
+	updateFileSidecar,
 } from '../../domain/directories';
 import { hasTrailingSlashPath, isCollectionObject, makeResourcePath } from '../../domain/path';
 import { hasCollectionResourceOrImplicit, rewriteStoredObject } from '../../domain/storage';
 import { DEAD_PROPERTY_PREFIX } from '../../shared/constants';
 import { DEFAULT_SIDECAR_CONFIG } from '../../shared/sidecar';
-import type { DeadProperty, DirectorySidecar, SidecarConfig } from '../../shared/types';
+import type { DeadProperty, DirectorySidecar, FileSidecar, SidecarConfig } from '../../shared/types';
 import { getDeadPropertyKey, parseProppatchRequest } from '../xml';
 import { createTextResponse, readXmlBodyWithLimit, xmlResponse } from '../responses';
 import { appendPropstatProperties, isProtectedProperty, renderProppatchResponse } from './property-shared';
@@ -37,9 +40,11 @@ export async function handleProppatch(
 		return lockResponse;
 	}
 
-	let [object, sidecarResult] = await Promise.all([
+	let sidecarKey = getDirectorySidecarKey(resourcePath, sidecarConfig);
+	let [object, sidecarResult, fileSidecarResult] = await Promise.all([
 		bucket.head(resourcePath),
-		readDirectorySidecarState(bucket, getDirectorySidecarKey(resourcePath, sidecarConfig)),
+		readDirectorySidecarState(bucket, sidecarKey),
+		readFileSidecarState(bucket, sidecarKey),
 	]);
 	let preconditionResponse = assertIfMatch(request, object);
 	if (preconditionResponse !== null) {
@@ -71,7 +76,6 @@ export async function handleProppatch(
 		return createTextResponse('notFound');
 	}
 
-	let customMetadata = object ? getPreservedCustomMetadata(object.customMetadata) : {};
 	let successfulSetProperties: DeadProperty[] = [];
 	let failedSetProperties: DeadProperty[] = [];
 	let successfulRemoveProperties: DeadProperty[] = [];
@@ -104,15 +108,8 @@ export async function handleProppatch(
 		}
 
 		if (operation.action === 'set') {
-			if (!isDirectory) {
-				customMetadata[getDeadPropertyKey(operation.property.namespaceURI, operation.property.localName)] =
-					JSON.stringify(operation.property);
-			}
 			successfulSetProperties.push(operation.property);
 		} else {
-			if (!isDirectory) {
-				delete customMetadata[getDeadPropertyKey(operation.property.namespaceURI, operation.property.localName)];
-			}
 			successfulRemoveProperties.push(operation.property);
 		}
 	}
@@ -171,11 +168,40 @@ export async function handleProppatch(
 			if (object === null) {
 				return createTextResponse('notFound');
 			}
-			let updated = await rewriteStoredObject(bucket, object.key, customMetadata, object.httpMetadata);
-			if (!updated) {
-				return createTextResponse('notFound');
+			let baseFileSidecar =
+				fileSidecarResult.exists && fileSidecarResult.sidecar !== undefined
+					? fileSidecarResult.sidecar
+					: readLegacyFileSidecar(object.customMetadata);
+			let writeResponse = await updateFileSidecar(bucket, sidecarKey, (currentSidecar, currentExists) => {
+				let base = currentExists && currentSidecar !== undefined ? currentSidecar : baseFileSidecar;
+				let nextProps: Record<string, DeadProperty> = { ...(base.props ?? {}) };
+				for (const operation of parsedRequest.operations) {
+					if (isProtectedProperty(operation.property)) {
+						continue;
+					}
+					let propertyKey = getDeadPropertyKey(operation.property.namespaceURI, operation.property.localName);
+					if (operation.action === 'set') {
+						nextProps[propertyKey] = operation.property;
+					} else {
+						delete nextProps[propertyKey];
+					}
+				}
+				let nextSidecar: FileSidecar = { kind: 'file' };
+				if (base.uploaded !== undefined) {
+					nextSidecar.uploaded = base.uploaded;
+				}
+				if (Object.keys(nextProps).length > 0) {
+					nextSidecar.props = nextProps;
+				}
+				if (base.locks !== undefined && base.locks.length > 0) {
+					nextSidecar.locks = base.locks;
+				}
+				return nextSidecar;
+			});
+			if (writeResponse !== null) {
+				return writeResponse;
 			}
-			responseHeaders = buildResourceVersionHeaders(updated);
+			responseHeaders = buildResourceVersionHeaders(object);
 		}
 	}
 

@@ -47,6 +47,7 @@ function parseAuthorizedUsers(authUsers: string | undefined): BasicCredentials[]
 }
 
 let usersCache = new WeakMap<object, BasicCredentials[]>();
+let userDigestsCache = new WeakMap<BasicCredentials[], Uint8Array[]>();
 
 export function getAuthorizedUsers(env: {
 	AUTH_USERS?: string;
@@ -71,6 +72,20 @@ async function sha256Digest(bytes: Uint8Array<ArrayBuffer>): Promise<Uint8Array>
 	return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
 }
 
+async function getAuthorizedUserDigests(authorizedUsers: BasicCredentials[]): Promise<Uint8Array[]> {
+	let cached = userDigestsCache.get(authorizedUsers);
+	if (cached !== undefined) {
+		return cached;
+	}
+
+	let encoder = new TextEncoder();
+	let digests = await Promise.all(
+		authorizedUsers.map((entry) => sha256Digest(encoder.encode(`${entry.username}:${entry.password}`))),
+	);
+	userDigestsCache.set(authorizedUsers, digests);
+	return digests;
+}
+
 export async function isAuthorized(authorizationHeader: string, authorizedUsers: BasicCredentials[]): Promise<boolean> {
 	let credentials = decodeBasicCredentials(authorizationHeader);
 	if (credentials === null) {
@@ -78,10 +93,13 @@ export async function isAuthorized(authorizationHeader: string, authorizedUsers:
 	}
 
 	let encoder = new TextEncoder();
-	let hashedCredentials = await sha256Digest(encoder.encode(credentials));
+	let [hashedCredentials, authorizedDigests] = await Promise.all([
+		sha256Digest(encoder.encode(credentials)),
+		getAuthorizedUserDigests(authorizedUsers),
+	]);
 	let matched = false;
-	for (const entry of authorizedUsers) {
-		if (timingSafeEqual(hashedCredentials, await sha256Digest(encoder.encode(`${entry.username}:${entry.password}`)))) {
+	for (const digest of authorizedDigests) {
+		if (timingSafeEqual(hashedCredentials, digest)) {
 			matched = true;
 		}
 	}

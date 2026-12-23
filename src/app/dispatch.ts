@@ -4,6 +4,7 @@ import { createTextResponse } from '../webdav/responses';
 import { handleDelete, handleGet, handleHead, handleMkcol, handlePut } from '../webdav/http/handlers';
 import { handleCopy, handleLock, handleMove, handlePropfind, handleProppatch, handleUnlock } from '../webdav/index.js';
 import { acquireResourceMutationGuards, createGuardAwareBucket, LockMutationGuardLostError } from '../domain/locks';
+import { createRequestReadCacheBucket } from '../domain/request-cache';
 import {
 	InvalidResourcePathError,
 	isReservedWebdavNamespace,
@@ -107,7 +108,12 @@ export async function dispatchHandler(
 			if (guard.isLost()) {
 				return createTextResponse('unavailable');
 			}
-			return await handler(request, createGuardAwareBucket(bucket, guard), sidecarConfig, mutationGuard);
+			return await handler(
+				request,
+				createRequestReadCacheBucket(createGuardAwareBucket(bucket, guard)),
+				sidecarConfig,
+				mutationGuard,
+			);
 		} catch (error) {
 			if (error instanceof LockMutationGuardLostError) {
 				return createTextResponse('unavailable');
@@ -118,5 +124,5 @@ export async function dispatchHandler(
 		}
 	}
 
-	return handler(request, bucket, sidecarConfig, mutationGuard);
+	return handler(request, createRequestReadCacheBucket(bucket), sidecarConfig, mutationGuard);
 }

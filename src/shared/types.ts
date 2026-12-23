@@ -36,12 +36,21 @@ export type LockDetails = {
 
 export type DirectorySidecarProps = Record<string, DeadProperty>;
 
-export type DirectorySidecar = {
-	kind: 'directory';
+export type SidecarMetadata = {
 	props?: DirectorySidecarProps;
 	locks?: LockDetails[];
 	uploaded?: Date;
 };
+
+export type DirectorySidecar = SidecarMetadata & {
+	kind: 'directory';
+};
+
+export type FileSidecar = SidecarMetadata & {
+	kind: 'file';
+};
+
+export type ResourceSidecar = DirectorySidecar | FileSidecar;
 
 export type LegacyDirectoryMarker = {
 	props?: DirectorySidecarProps;

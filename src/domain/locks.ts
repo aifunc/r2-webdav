@@ -7,10 +7,11 @@ import {
 } from '../shared/constants';
 import { escapeXml } from '../shared/escape';
 import { DEFAULT_SIDECAR_CONFIG, getSidecarPrefix } from '../shared/sidecar';
-import { getDirectorySidecarKey, isDirectorySidecarKey, readDirectorySidecarState } from './directories';
-import { decodeResourcePath, getAncestorPaths, getCollectionPrefix, getResourceHref } from './path';
+import { getSidecarKey, isSidecarKey, parseInlineResourceSidecar, readResourceSidecarState } from './directories';
+import { decodeResourcePath, getAncestorPaths, getCollectionPrefix, getResourceHref, isCollectionObject } from './path';
 import { listAll } from './storage';
-import type { DirectorySidecar, LockDetails, SidecarConfig } from '../shared/types';
+import type { ResourceSidecarState } from './directories';
+import type { LockDetails, SidecarConfig } from '../shared/types';
 
 const SUPPORTED_LOCK_SCOPES: LockDetails['scope'][] = ['exclusive', 'shared'];
 const LOCK_FAILURE_RESPONSES = {
@@ -191,13 +192,21 @@ export function hasLockScopeConflict(lockDetails: LockDetails[], requestedScope:
 	return lockDetails.some((lockDetail) => lockDetail.scope === 'exclusive');
 }
 
-async function readDirectorySidecarLockDetails(
-	bucket: R2Bucket,
-	resourcePath: string,
-	sidecarConfig: SidecarConfig,
-): Promise<{ exists: boolean; locks: LockDetails[] }> {
-	let state = await readDirectorySidecarState(bucket, getDirectorySidecarKey(resourcePath, sidecarConfig));
-	return { exists: state.exists, locks: state.sidecar?.locks ?? [] };
+function readMatchingSidecarLocks(
+	resource: R2Object | null,
+	state: ResourceSidecarState,
+): { exists: boolean; locks: LockDetails[] } {
+	if (!state.exists) {
+		return { exists: false, locks: [] };
+	}
+	let expectedKind = resource !== null && !isCollectionObject(resource) ? 'file' : 'directory';
+	if (state.sidecar === undefined) {
+		return expectedKind === 'directory' ? { exists: true, locks: [] } : { exists: false, locks: [] };
+	}
+	if (state.sidecar.kind !== expectedKind) {
+		return { exists: false, locks: [] };
+	}
+	return { exists: true, locks: state.sidecar.locks ?? [] };
 }
 
 export async function readLockState(
@@ -213,26 +222,29 @@ export async function readLockState(
 	objectLocks: LockDetails[];
 	sidecarExists: boolean;
 }> {
-	let sidecarKey = getDirectorySidecarKey(resourcePath, sidecarConfig);
-	let [resource, sidecarResult] = await Promise.all([
+	let sidecarKey = getSidecarKey(resourcePath, sidecarConfig);
+	let [resource, sidecarState] = await Promise.all([
 		bucket.head(resourcePath),
-		readDirectorySidecarLockDetails(bucket, resourcePath, sidecarConfig),
+		readResourceSidecarState(bucket, sidecarKey),
 	]);
-	let sidecarLocks = sidecarResult.locks;
+	let effectiveSidecar = readMatchingSidecarLocks(resource, sidecarState);
+	let sidecarExists = effectiveSidecar.exists;
+	let sidecarLocks = effectiveSidecar.locks;
 	let objectLocks = getLockDetails(resource?.customMetadata);
-	if (resource !== null && resource.customMetadata?.resourcetype !== '<collection />') {
+	if (sidecarExists) {
+		objectLocks = [];
+	} else {
 		sidecarLocks = [];
-		sidecarResult = { exists: false, locks: [] };
 	}
-	let locks = sidecarResult.exists ? sidecarLocks : objectLocks;
+	let locks = sidecarExists ? sidecarLocks : objectLocks;
 	return {
 		resourcePath,
 		resource,
 		locks,
-		sidecarKey: sidecarResult.exists ? sidecarKey : null,
+		sidecarKey: sidecarExists ? sidecarKey : null,
 		sidecarLocks,
-		objectLocks: sidecarResult.exists ? [] : objectLocks,
-		sidecarExists: sidecarResult.exists,
+		objectLocks,
+		sidecarExists,
 	};
 }
 
@@ -619,17 +631,20 @@ export async function assertLockPermission(
 	if (ifHeaderResult === false) {
 		return createLockFailureResponse('preconditionFailed');
 	}
+	let ancestorStates = await Promise.all(
+		getAncestorPaths(resourcePath).map(async (candidate) => {
+			let [resource, sidecarState] = await Promise.all([
+				candidate === '' ? null : bucket.head(candidate),
+				readResourceSidecarState(bucket, getSidecarKey(candidate, sidecarConfig)),
+			]);
+			let effectiveSidecar = readMatchingSidecarLocks(resource, sidecarState);
+			return { candidate, resource, ...effectiveSidecar };
+		}),
+	);
 	let existingLockTokens = new Set<string>();
-	for (const candidate of getAncestorPaths(resourcePath)) {
-		let [resource, sidecarResult] = await Promise.all([
-			bucket.head(candidate),
-			readDirectorySidecarLockDetails(bucket, candidate, sidecarConfig),
-		]);
-		if (resource !== null && resource.customMetadata?.resourcetype !== '<collection />') {
-			sidecarResult = { exists: false, locks: [] };
-		}
-		let lockDetails = sidecarResult.exists
-			? filterScopedLockDetails(resourcePath, candidate, sidecarResult.locks, options)
+	for (const { candidate, resource, exists, locks } of ancestorStates) {
+		let lockDetails = exists
+			? filterScopedLockDetails(resourcePath, candidate, locks, options)
 			: getScopedLockDetails(resourcePath, candidate, resource?.customMetadata, options);
 		for (const lockDetail of lockDetails) {
 			existingLockTokens.add(lockDetail.token);
@@ -671,15 +686,17 @@ export async function assertNoDescendantLockConflicts(
 	requestedScope: LockDetails['scope'] = 'exclusive',
 ): Promise<Response | null> {
 	let prefix = getCollectionPrefix(resourcePath);
-	for await (let descendant of listAll(bucket, prefix, true)) {
+	for await (let descendant of listAll(bucket, prefix, true, ['customMetadata'])) {
 		if (descendant.key === resourcePath) {
 			continue;
 		}
 		let lockDetails = getLockDetails(descendant.customMetadata);
-		if (lockDetails.length === 0 && descendant.customMetadata?.resourcetype === '<collection />') {
-			let sidecar = (await readDirectorySidecarState(bucket, getDirectorySidecarKey(descendant.key, sidecarConfig)))
-				.sidecar;
-			lockDetails = sidecar?.locks ?? [];
+		if (lockDetails.length === 0) {
+			continue;
+		}
+		let sidecarState = await readResourceSidecarState(bucket, getSidecarKey(descendant.key, sidecarConfig));
+		if (readMatchingSidecarLocks(descendant, sidecarState).exists) {
+			continue;
 		}
 		if (lockDetails.some((lock) => requestedScope === 'exclusive' || lock.scope === 'exclusive')) {
 			return createLockFailureResponse('locked');
@@ -687,14 +704,14 @@ export async function assertNoDescendantLockConflicts(
 	}
 
 	let sidecarPrefix = `${getSidecarPrefix(sidecarConfig)}/${resourcePath === '' ? '' : `${resourcePath}/`}`;
-	for await (let object of listAll(bucket, sidecarPrefix, true)) {
-		if (!isDirectorySidecarKey(object.key, sidecarConfig)) {
+	for await (let object of listAll(bucket, sidecarPrefix, true, ['customMetadata'])) {
+		if (!isSidecarKey(object.key, sidecarConfig)) {
 			continue;
 		}
 		if (getResourcePathFromSidecarKey(object.key, sidecarConfig) === resourcePath) {
 			continue;
 		}
-		let sidecar = (await readDirectorySidecarState(bucket, object.key)).sidecar;
+		let sidecar = parseInlineResourceSidecar(object) ?? (await readResourceSidecarState(bucket, object.key)).sidecar;
 		if ((sidecar?.locks ?? []).some((lock) => requestedScope === 'exclusive' || lock.scope === 'exclusive')) {
 			return createLockFailureResponse('locked');
 		}
@@ -716,15 +733,12 @@ export async function assertRecursiveDeletePermission(
 
 	let requestResource = resourcePath === '' ? null : await bucket.head(resourcePath);
 	let prefix = getCollectionPrefix(resourcePath);
-	for await (let descendant of listAll(bucket, prefix, true)) {
+	for await (let descendant of listAll(bucket, prefix, true, ['customMetadata'])) {
 		let lockDetails = getLockDetails(descendant.customMetadata);
 		if (lockDetails.length > 0) {
-			if (descendant.customMetadata?.resourcetype === '<collection />') {
-				let sidecarKey = getDirectorySidecarKey(descendant.key, sidecarConfig);
-				let sidecarObject = await bucket.get(sidecarKey);
-				if (sidecarObject !== null) {
-					continue;
-				}
+			let sidecarState = await readResourceSidecarState(bucket, getSidecarKey(descendant.key, sidecarConfig));
+			if (readMatchingSidecarLocks(descendant, sidecarState).exists) {
+				continue;
 			}
 			let requestLockTokens = getRequestLockTokensForTarget(request, requestResource, descendant.key, descendant);
 			if (requestLockTokens.unsupported) {
@@ -737,11 +751,11 @@ export async function assertRecursiveDeletePermission(
 	}
 
 	let sidecarPrefix = `${getSidecarPrefix(sidecarConfig)}/${resourcePath === '' ? '' : `${resourcePath}/`}`;
-	for await (let object of listAll(bucket, sidecarPrefix, true)) {
-		if (!isDirectorySidecarKey(object.key, sidecarConfig)) {
+	for await (let object of listAll(bucket, sidecarPrefix, true, ['customMetadata'])) {
+		if (!isSidecarKey(object.key, sidecarConfig)) {
 			continue;
 		}
-		let sidecar = (await readDirectorySidecarState(bucket, object.key)).sidecar;
+		let sidecar = parseInlineResourceSidecar(object) ?? (await readResourceSidecarState(bucket, object.key)).sidecar;
 		let lockDetails = sidecar?.locks ?? [];
 		if (lockDetails.length === 0) {
 			continue;
@@ -1115,18 +1129,16 @@ export async function findMatchingLock(
 ): Promise<{ resource: R2Object | null; lockDetails: LockDetails; sidecarKey: string | null } | null> {
 	let requestResource = resourcePath === '' ? null : await bucket.head(resourcePath);
 	for (const current of getAncestorPaths(resourcePath)) {
-		let [resource, sidecarResult] = await Promise.all([
+		let [resource, sidecarState] = await Promise.all([
 			bucket.head(current),
-			readDirectorySidecarLockDetails(bucket, current, sidecarConfig),
+			readResourceSidecarState(bucket, getSidecarKey(current, sidecarConfig)),
 		]);
-		if (resource !== null && resource.customMetadata?.resourcetype !== '<collection />') {
-			sidecarResult = { exists: false, locks: [] };
-		}
+		let effectiveSidecar = readMatchingSidecarLocks(resource, sidecarState);
 		let requestLockTokens = getRequestLockTokensForTarget(request, requestResource, current, resource);
 		if (requestLockTokens.unsupported) {
 			return null;
 		}
-		if (!sidecarResult.exists) {
+		if (!effectiveSidecar.exists) {
 			let lockDetails = getScopedLockDetails(resourcePath, current, resource?.customMetadata).find((lockDetail) =>
 				requestLockTokens.tokens.includes(lockDetail.token),
 			);
@@ -1136,14 +1148,14 @@ export async function findMatchingLock(
 			continue;
 		}
 
-		let sidecarLockDetails = filterScopedLockDetails(resourcePath, current, sidecarResult.locks).find((lockDetail) =>
+		let sidecarLockDetails = filterScopedLockDetails(resourcePath, current, effectiveSidecar.locks).find((lockDetail) =>
 			requestLockTokens.tokens.includes(lockDetail.token),
 		);
 		if (sidecarLockDetails !== undefined) {
 			return {
 				resource,
 				lockDetails: sidecarLockDetails,
-				sidecarKey: getDirectorySidecarKey(current, sidecarConfig),
+				sidecarKey: getSidecarKey(current, sidecarConfig),
 			};
 		}
 	}

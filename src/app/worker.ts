@@ -24,7 +24,6 @@ export default {
 			request.method !== 'OPTIONS' &&
 			!(await isAuthorized(request.headers.get('Authorization') ?? '', getAuthorizedUsers(env)))
 		) {
-			await scheduler.wait(1000);
 			return applyCorsHeaders(
 				request,
 				new Response('Unauthorized', {

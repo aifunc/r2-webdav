@@ -5,11 +5,19 @@ import {
 	rewriteLockRoots,
 	stripLockMetadata,
 } from '../../domain/locks';
-import { stripDirectoryLocks } from '../../domain/directories';
+import {
+	getDirectorySidecarKey,
+	putResourceSidecar,
+	readFileSidecarState,
+	readLegacyFileSidecar,
+	readResourceSidecarState,
+	stripFileMetadata,
+	stripSidecarLocks,
+} from '../../domain/directories';
 import { isCollectionObject, getResourceHref, makeResourcePath } from '../../domain/path';
 import { resolveResource } from '../../domain/storage';
 import { DEFAULT_SIDECAR_CONFIG } from '../../shared/sidecar';
-import type { SidecarConfig } from '../../shared/types';
+import type { FileSidecar, SidecarConfig } from '../../shared/types';
 import { handleDelete } from '../http/handlers';
 import { assertIfMatch, assertUnmodifiedSince } from '../http/shared';
 import {
@@ -27,6 +35,44 @@ import {
 	transferCompletedResponse,
 	transferOrNotFound,
 } from '../responses';
+
+async function loadEffectiveFileSidecar(
+	bucket: R2Bucket,
+	resourcePath: string,
+	object: R2Object,
+	sidecarConfig: SidecarConfig,
+): Promise<FileSidecar> {
+	let state = await readFileSidecarState(bucket, getDirectorySidecarKey(resourcePath, sidecarConfig));
+	if (state.exists && state.sidecar !== undefined) {
+		return state.sidecar;
+	}
+	return readLegacyFileSidecar(object.customMetadata);
+}
+
+function buildTransferredFileSidecar(source: FileSidecar, destination: string, moveLocks: boolean): FileSidecar {
+	let transferred: FileSidecar = { kind: 'file' };
+	if (source.props !== undefined) {
+		transferred.props = source.props;
+	}
+	if (moveLocks && source.locks !== undefined && source.locks.length > 0) {
+		transferred.locks = source.locks.map((lockDetail) => ({
+			...lockDetail,
+			root: getResourceHref(destination, false),
+		}));
+	}
+	return transferred;
+}
+
+function hasFileSidecarMetadata(sidecar: FileSidecar): boolean {
+	return (
+		(sidecar.props !== undefined && Object.keys(sidecar.props).length > 0) ||
+		(sidecar.locks !== undefined && sidecar.locks.length > 0)
+	);
+}
+
+async function hasFileKindSidecar(bucket: R2Bucket, sidecarKey: string): Promise<boolean> {
+	return (await readResourceSidecarState(bucket, sidecarKey)).sidecar?.kind === 'file';
+}
 
 export async function handleCopy(
 	request: Request,
@@ -115,7 +161,7 @@ export async function handleCopy(
 					destination,
 					(object) => stripLockMetadata(object.customMetadata),
 					sidecarConfig,
-					{ mapSidecar: stripDirectoryLocks },
+					{ mapSidecar: stripSidecarLocks },
 				);
 				return completeTransfer(transferResponse, destinationExists, destination, true);
 			},
@@ -131,7 +177,7 @@ export async function handleCopy(
 					destination,
 					(object) => stripLockMetadata(object.customMetadata),
 					sidecarConfig,
-					{ includeDescendants: false, mapSidecar: stripDirectoryLocks },
+					{ includeDescendants: false, mapSidecar: stripSidecarLocks },
 				);
 				return completeTransfer(copyResponse, destinationExists, destination, true);
 			},
@@ -144,12 +190,22 @@ export async function handleCopy(
 		return createTextResponse('notFound');
 	}
 
+	let sourceSidecar = await loadEffectiveFileSidecar(bucket, resourcePath, resource.object, sidecarConfig);
 	let copyResponse = await transferOrNotFound(
 		bucket,
 		resource.object,
 		destination,
-		stripLockMetadata(resource.object.customMetadata),
+		stripFileMetadata(resource.object.customMetadata),
 	);
+	if (!(copyResponse instanceof Response)) {
+		let destinationSidecarKey = getDirectorySidecarKey(destination, sidecarConfig);
+		let destinationSidecar = buildTransferredFileSidecar(sourceSidecar, destination, false);
+		if (hasFileSidecarMetadata(destinationSidecar)) {
+			await putResourceSidecar(bucket, destinationSidecarKey, destinationSidecar);
+		} else if (await hasFileKindSidecar(bucket, destinationSidecarKey)) {
+			await bucket.delete(destinationSidecarKey);
+		}
+	}
 	return completeTransfer(copyResponse, destinationExists, destination, false);
 }
 
@@ -255,7 +311,7 @@ export async function handleMove(
 						...sidecar,
 						locks: sidecar.locks?.map((lockDetail) => ({
 							...lockDetail,
-							root: getResourceHref(destinationResourcePath, true),
+							root: getResourceHref(destinationResourcePath, sidecar.kind === 'directory'),
 						})),
 					}),
 				},
@@ -273,12 +329,24 @@ export async function handleMove(
 		return createTextResponse('notFound');
 	}
 
+	let sourceSidecar = await loadEffectiveFileSidecar(bucket, resourcePath, resource.object, sidecarConfig);
 	let moveResponse = await transferOrNotFound(
 		bucket,
 		resource.object,
 		destination,
-		rewriteLockRoots(getPreservedCustomMetadata(resource.object.customMetadata), destination, false),
-		{ deleteSource: true },
+		stripFileMetadata(resource.object.customMetadata),
 	);
+	if (!(moveResponse instanceof Response)) {
+		let sourceSidecarKey = getDirectorySidecarKey(resourcePath, sidecarConfig);
+		let destinationSidecarKey = getDirectorySidecarKey(destination, sidecarConfig);
+		let destinationSidecar = buildTransferredFileSidecar(sourceSidecar, destination, true);
+		let deleteKeys = [resource.object.key, sourceSidecarKey];
+		if (hasFileSidecarMetadata(destinationSidecar)) {
+			await putResourceSidecar(bucket, destinationSidecarKey, destinationSidecar);
+		} else if (await hasFileKindSidecar(bucket, destinationSidecarKey)) {
+			deleteKeys.push(destinationSidecarKey);
+		}
+		await bucket.delete(deleteKeys);
+	}
 	return completeTransfer(moveResponse, destinationExists, destination, false);
 }

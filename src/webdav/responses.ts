@@ -14,7 +14,7 @@ import {
 	transferDirectoryResources,
 	transferObject,
 } from '../domain/storage';
-import type { DirectorySidecar, SidecarConfig } from '../shared/types';
+import type { ResourceSidecar, SidecarConfig } from '../shared/types';
 import { DEFAULT_SIDECAR_CONFIG } from '../shared/sidecar';
 import { buildResourceVersionHeaders } from './http/shared';
 
@@ -247,7 +247,7 @@ export async function transferCollectionOrNotFound(
 	options: {
 		deleteSource?: boolean;
 		includeDescendants?: boolean;
-		mapSidecar?: (sidecar: DirectorySidecar, destinationResourcePath: string) => DirectorySidecar;
+		mapSidecar?: (sidecar: ResourceSidecar, destinationResourcePath: string) => ResourceSidecar;
 	} = {},
 ): Promise<Response | null> {
 	let transferred = await transferDirectoryResources(
