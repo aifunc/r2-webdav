@@ -84,6 +84,13 @@ node scripts/migrate-directory-sidecars.mjs --dry-run
 node scripts/migrate-directory-sidecars.mjs
 ```
 
+已有 sidecar 对象如果缺少内联元数据，列表和扫描会回退到额外读取 sidecar 正文。升级后可先用 `--dry-run` 检查，再重复执行回填（脚本幂等，也可用 `--prefix <path>` 限定范围）：
+
+```bash
+node scripts/backfill-inline-sidecar-metadata.mjs --dry-run
+node scripts/backfill-inline-sidecar-metadata.mjs
+```
+
 ## 开发
 
 ```sh
