@@ -21,6 +21,7 @@ import {
 	isReservedWebdavNamespace,
 	isSameOrDescendantPath,
 	joinResourcePath,
+	getParentPath,
 	trimTrailingSlash,
 } from './path';
 import type { DirectorySidecar, ResourceSidecar, SidecarConfig } from '../shared/types';
@@ -83,6 +84,46 @@ function addListedResource(entries: Map<string, ListedResource>, entry: ListedRe
 	if (!existing) {
 		entries.set(entry.key, entry);
 	}
+}
+
+function mergeListedSidecarEntry(
+	entries: Map<string, ListedResource>,
+	resourcePath: string,
+	sidecarResult: { exists: boolean; sidecar?: ResourceSidecar; uploaded?: Date },
+): void {
+	if (!sidecarResult.exists) {
+		return;
+	}
+	let sidecar = sidecarResult.sidecar;
+	let existing = entries.get(resourcePath);
+	if (sidecar?.kind === 'file') {
+		if (existing === undefined || existing.object === null || existing.isCollection) {
+			return;
+		}
+		let customMetadata = mergeFileMetadata(existing.object.customMetadata, sidecar);
+		entries.set(resourcePath, {
+			...existing,
+			object: { ...existing.object, customMetadata } as R2Object,
+		});
+		return;
+	}
+	if (existing?.object && existing.isCollection) {
+		let directory = sidecar ?? { kind: 'directory' as const };
+		let customMetadata = mergeDirectoryMetadata(existing.object.customMetadata, directory);
+		let object = customMetadata ? ({ ...existing.object, customMetadata } as R2Object) : existing.object;
+		entries.set(resourcePath, { key: resourcePath, object, isCollection: true });
+		return;
+	}
+	if (existing !== undefined && existing.object !== null && !existing.isCollection) {
+		return;
+	}
+
+	let directory = sidecar ?? { kind: 'directory' as const };
+	let customMetadata = mergeDirectoryMetadata(undefined, directory);
+	let object = customMetadata
+		? createVirtualDirectoryObject(resourcePath, customMetadata, sidecarResult.uploaded)
+		: null;
+	addListedResource(entries, { key: resourcePath, object, isCollection: true });
 }
 
 function parseDirectorySidecarPath(key: string, sidecarConfig: SidecarConfig): string | null {
@@ -393,36 +434,7 @@ export async function* listCollectionChildren(
 	for (let index = 0; index < sidecarChildren.length; index++) {
 		let sidecarEntry = sidecarChildren[index];
 		let sidecarResult = sidecarStates[index];
-		if (!sidecarResult.exists) {
-			continue;
-		}
-		let sidecar = sidecarResult.sidecar;
-		let existing = entries.get(sidecarEntry.resourcePath);
-		if (sidecar?.kind === 'file') {
-			if (existing === undefined || existing.object === null || existing.isCollection) {
-				continue;
-			}
-			let customMetadata = mergeFileMetadata(existing.object.customMetadata, sidecar);
-			entries.set(sidecarEntry.resourcePath, {
-				...existing,
-				object: { ...existing.object, customMetadata } as R2Object,
-			});
-			continue;
-		}
-		if (existing?.object && existing.isCollection) {
-			let directory = sidecar ?? { kind: 'directory' };
-			let customMetadata = mergeDirectoryMetadata(existing.object.customMetadata, directory);
-			let object = customMetadata ? ({ ...existing.object, customMetadata } as R2Object) : existing.object;
-			entries.set(sidecarEntry.resourcePath, { key: sidecarEntry.resourcePath, object, isCollection: true });
-			continue;
-		}
-
-		let directory = sidecar ?? { kind: 'directory' };
-		let customMetadata = mergeDirectoryMetadata(undefined, directory);
-		let object = customMetadata
-			? createVirtualDirectoryObject(sidecarEntry.resourcePath, customMetadata, sidecarResult.uploaded)
-			: null;
-		addListedResource(entries, { key: sidecarEntry.resourcePath, object, isCollection: true });
+		mergeListedSidecarEntry(entries, sidecarEntry.resourcePath, sidecarResult);
 	}
 
 	for (let entry of entries.values()) {
@@ -434,25 +446,115 @@ export async function* listCollectionDescendants(
 	bucket: R2Bucket,
 	resourcePath: string,
 	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
+	maxEntries: number = Number.POSITIVE_INFINITY,
 ): AsyncGenerator<ListedResource> {
-	let queue = [resourcePath];
-	let seen = new Set<string>();
+	let entries = new Map<string, ListedResource>();
+	let reachableCollections = new Set<string>();
+	let limit = Number.isFinite(maxEntries) ? maxEntries + 1 : Number.POSITIVE_INFINITY;
+	let collectionPrefix = getCollectionPrefix(resourcePath);
+	let reachedLimit = false;
 
-	while (queue.length > 0) {
-		let current = queue.shift();
-		if (current === undefined) {
+	let hasFileAncestor = (key: string): boolean => {
+		let remainder = key.slice(collectionPrefix.length);
+		let searchFrom = 0;
+		for (;;) {
+			let slash = remainder.indexOf('/', searchFrom);
+			if (slash === -1) {
+				return false;
+			}
+			let ancestor = collectionPrefix + remainder.slice(0, slash);
+			let entry = entries.get(ancestor);
+			if (entry?.object && !entry.isCollection) {
+				return true;
+			}
+			searchFrom = slash + 1;
+		}
+	};
+
+	let addImplicitAncestors = (key: string): void => {
+		let remainder = key.slice(collectionPrefix.length);
+		let searchFrom = 0;
+		for (;;) {
+			let slash = remainder.indexOf('/', searchFrom);
+			if (slash === -1) {
+				return;
+			}
+			let ancestor = collectionPrefix + remainder.slice(0, slash);
+			if (!entries.has(ancestor)) {
+				entries.set(ancestor, { key: ancestor, object: null, isCollection: true });
+				reachableCollections.add(ancestor);
+				if (entries.size >= limit) {
+					reachedLimit = true;
+					return;
+				}
+			}
+			searchFrom = slash + 1;
+		}
+	};
+
+	for await (let object of listAll(bucket, collectionPrefix, true, ['httpMetadata', 'customMetadata'])) {
+		if (reachedLimit) {
+			break;
+		}
+		if (isReservedWebdavNamespace(object.key, sidecarConfig) || hasFileAncestor(object.key)) {
 			continue;
 		}
-		for await (let entry of listCollectionChildren(bucket, current, sidecarConfig)) {
-			if (seen.has(entry.key)) {
+		addImplicitAncestors(object.key);
+		if (reachedLimit) {
+			break;
+		}
+		let isCollection = isCollectionObject(object);
+		entries.set(object.key, { key: object.key, object, isCollection });
+		if (isCollection) {
+			reachableCollections.add(object.key);
+		} else {
+			reachableCollections.delete(object.key);
+		}
+		if (entries.size >= limit) {
+			reachedLimit = true;
+		}
+	}
+
+	if (!reachedLimit) {
+		for await (let sidecarEntry of listDirectorySidecarEntries(bucket, resourcePath, sidecarConfig)) {
+			let sidecarPath = sidecarEntry.resourcePath;
+			if (
+				sidecarPath === resourcePath ||
+				!isSameOrDescendantPath(resourcePath, sidecarPath) ||
+				isReservedWebdavNamespace(sidecarPath, sidecarConfig)
+			) {
 				continue;
 			}
-			seen.add(entry.key);
-			yield entry;
-			if (entry.isCollection) {
-				queue.push(entry.key);
+			let parentPath = getParentPath(sidecarPath);
+			if (parentPath !== resourcePath && !reachableCollections.has(parentPath)) {
+				continue;
+			}
+
+			let sidecarResult =
+				sidecarEntry.sidecar !== undefined
+					? {
+							exists: true,
+							sidecar: sidecarEntry.sidecar,
+							uploaded: sidecarEntry.sidecar.uploaded ?? sidecarEntry.object.uploaded,
+						}
+					: await readResourceSidecarState(bucket, sidecarEntry.sidecarKey);
+			if (!sidecarResult.exists) {
+				continue;
+			}
+			mergeListedSidecarEntry(entries, sidecarPath, sidecarResult);
+			if (entries.get(sidecarPath)?.isCollection) {
+				reachableCollections.add(sidecarPath);
+			}
+			if (entries.size >= limit) {
+				reachedLimit = true;
+				break;
 			}
 		}
+	}
+
+	let listed = [...entries.values()].sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+	for (let index = 0; index < listed.length && index < limit; index++) {
+		yield listed[index];
 	}
 }
 

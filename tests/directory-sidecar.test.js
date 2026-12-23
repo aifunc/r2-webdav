@@ -2678,3 +2678,129 @@ test('writes oversized sidecars without inline metadata and falls back to the bo
 	assert.equal(state.sidecar?.kind, 'file');
 	assert.match(JSON.stringify(state.sidecar?.props), /x{100}/);
 });
+
+test('PROPFIND Depth infinity scans objects and sidecars recursively and merges metadata', async () => {
+	const inlineSidecar = (payload) => {
+		const serialized = serializeResourceSidecar(payload);
+		return {
+			bodyText: serialized,
+			customMetadata: { [SIDECAR_INLINE_METADATA_KEY]: serialized },
+		};
+	};
+	const docsSidecar = serializeResourceSidecar({
+		kind: 'directory',
+		props: {
+			[DEAD_PROPERTY_KEY]: { ...SIDECAR_DISPLAYNAME_PROPERTY, valueXml: 'DocsSidecar' },
+		},
+		locks: [{ ...LOCK_DETAIL_SAMPLE, token: '{{SECRET_dirsidecarlocktoken}}' }],
+	});
+	const readmeSidecar = serializeResourceSidecar({
+		kind: 'file',
+		props: {
+			[DEAD_PROPERTY_KEY]: { ...SIDECAR_DISPLAYNAME_PROPERTY, valueXml: 'FileSidecar' },
+		},
+		locks: [{ ...LOCK_DETAIL_SAMPLE, token: '{{SECRET_filesidecarlocktoken}}' }],
+	});
+	const objects = [
+		createObject('docs/readme.txt', {
+			bodyText: 'hello',
+			customMetadata: { [DEAD_PROPERTY_KEY]: JSON.stringify(DISPLAYNAME_PROPERTY) },
+		}),
+		createObject('docs/deep/file.txt', { bodyText: 'deep' }),
+		createObject('docs/stale.txt', {
+			bodyText: 'stale',
+			customMetadata: {
+				[DEAD_PROPERTY_KEY]: JSON.stringify({ ...DISPLAYNAME_PROPERTY, valueXml: 'StaleLegacy' }),
+			},
+		}),
+		createObject('.__sidecar__/docs.json', {
+			bodyText: docsSidecar,
+			customMetadata: { [SIDECAR_INLINE_METADATA_KEY]: docsSidecar },
+		}),
+		createObject('.__sidecar__/docs/readme.txt.json', {
+			bodyText: readmeSidecar,
+			customMetadata: { [SIDECAR_INLINE_METADATA_KEY]: readmeSidecar },
+		}),
+		createObject(
+			'.__sidecar__/docs/stale.txt.json',
+			inlineSidecar({
+				kind: 'directory',
+				props: {
+					[DEAD_PROPERTY_KEY]: { ...SIDECAR_DISPLAYNAME_PROPERTY, valueXml: 'StaleDir' },
+				},
+			}),
+		),
+		createObject('.__sidecar__/empty.json', inlineSidecar({ kind: 'directory' })),
+		createObject('.__sidecar__/orphan.txt.json', inlineSidecar({ kind: 'file' })),
+		createObject('.__sidecar__/nested/orphan.json', { bodyText: JSON.stringify({ kind: 'directory' }) }),
+	].sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+	const bucket = createListingBucket(objects);
+	const listCalls = [];
+	const originalList = bucket.list;
+	bucket.list = async (options = {}) => {
+		listCalls.push(options);
+		return originalList(options);
+	};
+	const originalGet = bucket.get;
+	let sidecarGets = 0;
+	bucket.get = async (key, options) => {
+		if (key.startsWith('.__sidecar__/')) {
+			sidecarGets++;
+			throw new Error(`unexpected sidecar fetch: ${key}`);
+		}
+		return originalGet(key, options);
+	};
+
+	const response = await handlePropfind(
+		new Request('http://example.com/', {
+			method: 'PROPFIND',
+			headers: { Depth: 'infinity' },
+		}),
+		bucket,
+	);
+
+	assert.equal(response.status, 207);
+	assert.equal(listCalls.length, 2);
+	assert.deepStrictEqual(listCalls.map((options) => options.prefix).sort(), ['', '.__sidecar__/']);
+	assert.ok(listCalls.every((options) => options.delimiter === undefined));
+	assert.equal(sidecarGets, 0);
+	const body = await response.text();
+	for (const href of [
+		'/docs/',
+		'/docs/readme.txt',
+		'/docs/deep/',
+		'/docs/deep/file.txt',
+		'/docs/stale.txt',
+		'/empty/',
+	]) {
+		assert.match(body, new RegExp(`<href>${href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</href>`));
+	}
+	assert.match(body, /DocsSidecar/);
+	assert.match(body, /FileSidecar/);
+	assert.match(body, /dirsidecarlocktoken/);
+	assert.match(body, /filesidecarlocktoken/);
+	assert.doesNotMatch(body, /<displayname[^>]*>Legacy<\/displayname>/);
+	assert.match(body, /StaleLegacy/);
+	assert.equal(body.includes('StaleDir'), false);
+	assert.equal(body.includes('.__sidecar__'), false);
+	assert.equal(body.includes('/nested/'), false);
+	assert.equal(body.includes('/orphan.txt'), false);
+});
+
+test('PROPFIND Depth infinity returns 507 past the entry cap', async () => {
+	const objects = [];
+	for (let index = 0; index < 5001; index++) {
+		objects.push(createObject(`file-${String(index).padStart(4, '0')}.txt`, { bodyText: 'x' }));
+	}
+	const bucket = createListingBucket(objects);
+
+	const response = await handlePropfind(
+		new Request('http://example.com/', {
+			method: 'PROPFIND',
+			headers: { Depth: 'infinity' },
+		}),
+		bucket,
+	);
+
+	assert.equal(response.status, 507);
+});

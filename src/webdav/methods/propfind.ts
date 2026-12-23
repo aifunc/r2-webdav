@@ -109,7 +109,7 @@ async function listPropfindResponses(
 ): Promise<{ responses: string[]; truncated: boolean }> {
 	let responses: string[] = [];
 	let iterator = isRecursive
-		? listCollectionDescendants(bucket, resourcePath, sidecarConfig)
+		? listCollectionDescendants(bucket, resourcePath, sidecarConfig, maxEntries)
 		: listCollectionChildren(bucket, resourcePath, sidecarConfig);
 	for await (let entry of iterator) {
 		if (responses.length >= maxEntries) {
