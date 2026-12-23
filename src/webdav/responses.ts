@@ -5,7 +5,6 @@ import {
 	getResourceHref,
 	hasConflictingCollectionDestination,
 	isReservedWebdavNamespace,
-	isSameOrDescendantPath,
 	parseDestinationPath,
 } from '../domain/path';
 import {
@@ -203,7 +202,7 @@ export function resolveDestinationTarget(
 	if (
 		destination === null ||
 		isReservedWebdavNamespace(destination, sidecarConfig) ||
-		isSameOrDescendantPath(resourcePath, destination)
+		hasConflictingCollectionDestination(resourcePath, destination)
 	) {
 		return createTextResponse('badRequest');
 	}

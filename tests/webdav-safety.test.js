@@ -25,6 +25,17 @@ function createCollectionObject(key) {
 	};
 }
 
+function createFileObject(key) {
+	return {
+		key,
+		size: 0,
+		etag: 'etag',
+		uploaded: new Date('2024-01-01T00:00:00.000Z'),
+		httpMetadata: {},
+		customMetadata: {},
+	};
+}
+
 function createAncestorConflictBucket() {
 	const operations = {
 		put: [],
@@ -37,10 +48,13 @@ function createAncestorConflictBucket() {
 			if (key === 'parent' || key === 'parent/child') {
 				return createCollectionObject(key);
 			}
+			if (key === 'parent/child/file.txt') {
+				return createFileObject(key);
+			}
 			return null;
 		},
 		async get(key) {
-			if (key === 'parent/child') {
+			if (key === 'parent/child' || key === 'parent/child/file.txt') {
 				return {
 					body: new Uint8Array(),
 					httpMetadata: {},
@@ -76,6 +90,22 @@ for (const { name, handler } of TRANSFER_METHOD_CASES) {
 			method: name,
 			headers: {
 				Destination: 'http://example.com/parent/',
+			},
+		});
+
+		const response = await handler(request, bucket);
+
+		assert.equal(response.status, 400);
+		assert.deepEqual(bucket.operations.put, []);
+		assert.deepEqual(bucket.operations.delete, []);
+	});
+
+	test(`${name} rejects transferring a file to an ancestor collection`, async () => {
+		const bucket = createAncestorConflictBucket();
+		const request = new Request('http://example.com/parent/child/file.txt', {
+			method: name,
+			headers: {
+				Destination: 'http://example.com/parent/child/',
 			},
 		});
 
