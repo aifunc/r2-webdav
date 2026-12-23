@@ -1,4 +1,4 @@
-import { DEAD_PROPERTY_PREFIX } from '../shared/constants';
+import { DEAD_PROPERTY_PREFIX, DIRECTORY_TRANSFER_CONCURRENCY } from '../shared/constants';
 import { DEFAULT_SIDECAR_CONFIG, getSidecarPrefix } from '../shared/sidecar';
 import {
 	getDirectorySidecarKey,
@@ -659,6 +659,46 @@ async function loadDirectorySidecarTransfer(
 	};
 }
 
+type BoundedTaskResult = {
+	stopped: boolean;
+	failed: boolean;
+	error: unknown;
+};
+
+async function runBoundedTasks<T>(
+	items: readonly T[],
+	concurrency: number,
+	worker: (item: T, index: number, shouldStop: () => boolean) => Promise<boolean>,
+): Promise<BoundedTaskResult> {
+	let nextIndex = 0;
+	let stopped = false;
+	let failed = false;
+	let error: unknown;
+	let workerCount = Math.min(items.length, Math.max(1, Math.floor(concurrency)));
+	let workers = Array.from({ length: workerCount }, async () => {
+		while (!stopped) {
+			let index = nextIndex++;
+			if (index >= items.length) {
+				return;
+			}
+			try {
+				let shouldContinue = await worker(items[index], index, () => stopped);
+				if (!shouldContinue) {
+					stopped = true;
+				}
+			} catch (caught) {
+				stopped = true;
+				if (!failed) {
+					failed = true;
+					error = caught;
+				}
+			}
+		}
+	});
+	await Promise.all(workers);
+	return { stopped, failed, error };
+}
+
 export async function transferDirectoryResources(
 	bucket: R2Bucket,
 	sourcePath: string,
@@ -742,10 +782,17 @@ export async function transferDirectoryResources(
 		}
 	}
 
-	let loadedSidecarTransfers = await Promise.all(
-		sidecarEntries.map((entry) => {
+	let loadedSidecarTransfers: ({
+		destinationKey: string;
+		sourceKey: string;
+		sidecar: ResourceSidecar;
+	} | null)[] = new Array(sidecarEntries.length);
+	let sidecarLoadResult = await runBoundedTasks(
+		sidecarEntries,
+		DIRECTORY_TRANSFER_CONCURRENCY,
+		async (entry, index, shouldStop) => {
 			let destinationResourcePath = getTransferTargetDirectoryPath(sourcePath, destination, entry.resourcePath);
-			return loadDirectorySidecarTransfer(
+			let loaded = await loadDirectorySidecarTransfer(
 				bucket,
 				entry.sidecarKey,
 				getDirectorySidecarKey(destinationResourcePath, sidecarConfig),
@@ -753,9 +800,17 @@ export async function transferDirectoryResources(
 				destinationResourcePath,
 				entry.sidecar,
 			);
-		}),
+			if (shouldStop()) {
+				return false;
+			}
+			loadedSidecarTransfers[index] = loaded;
+			return loaded !== null;
+		},
 	);
-	if (loadedSidecarTransfers.some((entry) => entry === null)) {
+	if (sidecarLoadResult.failed) {
+		throw sidecarLoadResult.error;
+	}
+	if (sidecarLoadResult.stopped) {
 		return false;
 	}
 
@@ -767,34 +822,57 @@ export async function transferDirectoryResources(
 		}));
 
 	let writtenTargetKeys: string[] = [];
-	let completed = false;
-	try {
-		for (const entry of fileTransfers) {
+	let writeTasks: ((shouldStop: () => boolean) => Promise<boolean>)[] = [];
+	for (const entry of fileTransfers) {
+		writeTasks.push(async (shouldStop) => {
 			let source = await bucket.get(entry.sourceKey);
 			if (source === null) {
 				return false;
+			}
+			if (shouldStop()) {
+				return true;
 			}
 			await bucket.put(entry.targetKey, source.body, {
 				httpMetadata: entry.httpMetadata ?? source.httpMetadata,
 				customMetadata: entry.customMetadata,
 			});
 			writtenTargetKeys.push(entry.targetKey);
+			return true;
+		});
+	}
+	for (const loadedTransfer of loadedSidecarTransfers) {
+		if (loadedTransfer === null) {
+			return false;
 		}
-
-		for (const loadedTransfer of loadedSidecarTransfers) {
-			if (loadedTransfer === null) {
-				return false;
-			}
+		writeTasks.push(async () => {
 			await putResourceSidecar(bucket, loadedTransfer.destinationKey, loadedTransfer.sidecar);
 			writtenTargetKeys.push(loadedTransfer.destinationKey);
 			if (deleteSource) {
 				deleteKeys.push(loadedTransfer.sourceKey);
 			}
-		}
-
-		for (const transfer of legacyTransfers) {
+			return true;
+		});
+	}
+	for (const transfer of legacyTransfers) {
+		writeTasks.push(async () => {
 			await writeDirectorySidecar(bucket, transfer.targetPath, transfer.sidecar, sidecarConfig);
 			writtenTargetKeys.push(getDirectorySidecarKey(transfer.targetPath, sidecarConfig));
+			return true;
+		});
+	}
+
+	let completed = false;
+	try {
+		let writeResult = await runBoundedTasks(
+			writeTasks,
+			DIRECTORY_TRANSFER_CONCURRENCY,
+			async (write, _index, shouldStop) => write(shouldStop),
+		);
+		if (writeResult.failed) {
+			throw writeResult.error;
+		}
+		if (writeResult.stopped) {
+			return false;
 		}
 		completed = true;
 	} finally {
