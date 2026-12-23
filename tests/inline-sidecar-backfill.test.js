@@ -9,7 +9,9 @@ const {
 	SIDECAR_INLINE_METADATA_KEY,
 	SIDECAR_INLINE_METADATA_MAX_BYTES,
 	backfillInlineSidecars,
+	formatBackfillLogLine,
 	getInlineMetadataBackfill,
+	resolveSidecarPrefix,
 } = await import(pathToFileURL(path.resolve('scripts/backfill-inline-sidecar-metadata.mjs')).href);
 
 function addSidecar(objects, key, body, customMetadata = {}, etag = `etag-${key}`) {
@@ -91,6 +93,20 @@ test('backfill inline metadata script constants match the runtime', () => {
 	assert.equal(SIDECAR_INLINE_METADATA_KEY, SOURCE_INLINE_METADATA_KEY);
 	assert.equal(SIDECAR_INLINE_METADATA_KEY, 'sidecar');
 	assert.equal(SIDECAR_INLINE_METADATA_MAX_BYTES, 4096);
+});
+
+test('resolveSidecarPrefix matches the Worker sidecar prefix fallback', () => {
+	assert.equal(resolveSidecarPrefix('/.__custom__/'), '.__custom__');
+	assert.equal(resolveSidecarPrefix('custom'), '.__sidecar__');
+	assert.equal(resolveSidecarPrefix(''), '.__sidecar__');
+	assert.equal(resolveSidecarPrefix(undefined), '.__sidecar__');
+});
+
+test('backfill log lines escape control characters in sidecar keys', () => {
+	assert.equal(
+		formatBackfillLogLine('update', '.__sidecar__/a\nb\u001b[2J.json', 'ok'),
+		'[update] .__sidecar__/a\\u000ab\\u001b[2J.json ok\n',
+	);
 });
 
 test('backfillInlineSidecars stores inline metadata while preserving body and metadata', async () => {
@@ -258,6 +274,33 @@ test('backfillInlineSidecars supports prefix filtering and dry-run plans without
 		'plan .__sidecar__/docs.json (inline metadata, 20 bytes)',
 		'plan .__sidecar__/docs/deep.json (inline metadata, 20 bytes)',
 	]);
+});
+
+test('backfillInlineSidecars applies the runtime sidecar prefix fallback', async () => {
+	const objects = new Map();
+	addSidecar(objects, '.__sidecar__/docs.json', '{"kind":"directory"}');
+	addSidecar(objects, 'custom/docs.json', '{"kind":"directory"}');
+	const bucket = createBackfillBucket(objects);
+
+	const summary = await backfillInlineSidecars(bucket, {
+		log: () => {},
+		sidecarPrefix: 'custom',
+	});
+
+	assert.deepEqual(summary, {
+		scannedSidecars: 1,
+		skippedByPrefix: 0,
+		alreadyInline: 0,
+		updated: 1,
+		skippedOversized: 0,
+		skippedMissing: 0,
+		conflicts: 0,
+	});
+	assert.deepEqual(
+		bucket.operations.put.map((entry) => entry.key),
+		['.__sidecar__/docs.json'],
+	);
+	assert.equal(objects.get('custom/docs.json').customMetadata.sidecar, undefined);
 });
 
 test('backfillInlineSidecars reports missing objects and ETag conflicts', async () => {

@@ -96,6 +96,11 @@ function normalizeResourcePath(resourcePath) {
 	return String(resourcePath ?? '').replace(/^\/+|\/+$/g, '');
 }
 
+export function resolveSidecarPrefix(value) {
+	let candidate = normalizeResourcePath(value);
+	return candidate && candidate.startsWith('.') ? candidate : DEFAULT_SIDECAR_PREFIX;
+}
+
 function parseSidecarPayload(payload) {
 	if (typeof payload !== 'string') {
 		return undefined;
@@ -160,12 +165,23 @@ function matchesPrefix(resourcePath, prefix) {
 	return prefix === undefined || resourcePath === prefix || resourcePath.startsWith(`${prefix}/`);
 }
 
+function escapeLogText(value) {
+	return String(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (character) => {
+		let codePoint = character.codePointAt(0).toString(16).padStart(4, '0');
+		return `\\u${codePoint}`;
+	});
+}
+
+export function formatBackfillLogLine(type, sidecarKey, detail) {
+	return `[${escapeLogText(type)}] ${escapeLogText(sidecarKey)}${detail ? ` ${escapeLogText(detail)}` : ''}\n`;
+}
+
 function logAction(type, sidecarKey, detail) {
-	process.stdout.write(`[${type}] ${sidecarKey}${detail ? ` ${detail}` : ''}\n`);
+	process.stdout.write(formatBackfillLogLine(type, sidecarKey, detail));
 }
 
 export async function backfillInlineSidecars(bucket, options = {}) {
-	const sidecarPrefix = normalizeResourcePath(options.sidecarPrefix) || DEFAULT_SIDECAR_PREFIX;
+	const sidecarPrefix = resolveSidecarPrefix(options.sidecarPrefix);
 	const prefix = options.prefix === undefined ? undefined : normalizeResourcePath(options.prefix);
 	const dryRun = options.dryRun ?? false;
 	const log = options.log ?? logAction;
@@ -243,7 +259,7 @@ export async function backfillInlineSidecars(bucket, options = {}) {
 }
 
 function getConfiguredSidecarPrefix(config) {
-	return normalizeResourcePath(config.vars?.SIDECAR_PREFIX) || DEFAULT_SIDECAR_PREFIX;
+	return resolveSidecarPrefix(config.vars?.SIDECAR_PREFIX);
 }
 
 function getSelectedBucket(config, bindingName) {
