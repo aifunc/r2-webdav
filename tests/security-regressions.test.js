@@ -601,6 +601,11 @@ test('OPTIONS returns 200 so strict WebDAV clients can proceed', async () => {
 	assert.equal(response.headers.get('DAV'), '1, 2');
 	assert.match(response.headers.get('Allow') ?? '', /MKCOL/);
 	assert.equal(response.headers.get('Access-Control-Allow-Origin'), 'https://example.com');
+	let allowed = response.headers.get('Access-Control-Allow-Headers').toLowerCase().split(/,\s*/);
+	for (let name of ['if-match', 'if-none-match', 'if-modified-since', 'if-unmodified-since', 'if-range']) {
+		assert.ok(allowed.includes(name), name);
+	}
+	assert.match(response.headers.get('Access-Control-Expose-Headers'), /\baccept-ranges\b/i);
 });
 
 test('collections without a stored object do not advertise a bogus ETag', async () => {
@@ -621,6 +626,75 @@ test('collections without a stored object do not advertise a bogus ETag', async 
 
 	let body = await response.text();
 	assert.doesNotMatch(body, /undefined/);
+});
+
+test('GET and HEAD reject invalid tags before reading a file, collection or root from R2', async (t) => {
+	const bucket = createBucket([createObject('docs/a')]);
+	for (const op of ['head', 'get', 'list']) t.mock.method(bucket, op);
+	for (const path of ['docs/a', 'missing', '', 'docs/', 'missing/']) {
+		for (const method of ['GET', 'HEAD']) {
+			for (const header of ['If-Match', 'If-None-Match']) {
+				const response = await dispatchHandler(request(method, path, { [header]: 'invalid' }), bucket);
+				assert.equal(response.status, 400, `${method} /${path} ${header}`);
+				if (method === 'HEAD') assert.equal(response.body, null);
+			}
+		}
+	}
+	for (const op of ['head', 'get', 'list']) assert.equal(bucket[op].mock.callCount(), 0, op);
+});
+
+test('GET and HEAD apply collection existence conditions without treating a marker ETag as a listing validator', async () => {
+	const bucket = createBucket([
+		createObject('docs/a'),
+		createObject('legacy', { etag: 'marker', customMetadata: { resourcetype: '<collection />' } }),
+		createObject('.__sidecar__/empty.json', { bodyText: '{"kind":"directory"}' }),
+	]);
+	for (const method of ['GET', 'HEAD']) {
+		for (const path of ['', 'docs/', 'legacy/', 'empty/', 'missing/']) {
+			for (const [headers, status] of [
+				[{ 'If-Match': '*' }, 200],
+				[{ 'If-None-Match': '*' }, 304],
+				[{ 'If-Match': '"marker"', 'If-None-Match': '*' }, 412],
+				[{ 'If-None-Match': '"marker"' }, 200],
+			]) {
+				const response = await dispatchHandler(request(method, path, headers), bucket);
+				assert.equal(
+					response.status,
+					path === 'missing/' ? 404 : status,
+					`${method} /${path} ${JSON.stringify(headers)}`,
+				);
+				if (method === 'HEAD' || response.status === 304) assert.equal(response.body, null);
+				assert.equal(response.headers.has('ETag'), false);
+			}
+		}
+	}
+});
+
+test('conditional reads use HTTP seconds, ETag priority and the correct failure status', async () => {
+	let bucket = createBucket([
+		createObject('file.bin', { etag: 'abc', bodyText: 'abc', uploaded: new Date('2024-01-01T00:00:00.999Z') }),
+	]);
+	let current = 'Mon, 01 Jan 2024 00:00:00 GMT';
+	let past = 'Sun, 31 Dec 2023 23:59:59 GMT';
+	for (let [headers, expected] of [
+		[{ 'If-Unmodified-Since': past }, 412],
+		[{ 'If-Unmodified-Since': current }, 200],
+		[{ 'If-Modified-Since': current }, 304],
+		[{ 'If-Modified-Since': past }, 200],
+		[{ 'If-None-Match': 'W/"abc"' }, 304],
+		[{ 'If-Match': 'W/"abc"' }, 412],
+		[{ 'If-Match': '"a", "abc"', 'If-Unmodified-Since': past }, 200],
+		[{ 'If-None-Match': '"no"', 'If-Modified-Since': current }, 200],
+		[{ 'If-Match': '"no"', 'If-None-Match': '*', Range: 'bytes=100-' }, 412],
+		[{ 'If-None-Match': '*', Range: 'bytes=100-' }, 304],
+	]) {
+		for (let method of ['GET', 'HEAD']) {
+			let response = await dispatchHandler(request(method, 'file.bin', headers), bucket);
+			assert.equal(response.status, expected, `${method} ${JSON.stringify(headers)}`);
+			if (expected === 304) assert.equal(response.headers.get('ETag'), '"abc"');
+			if (method === 'HEAD' || expected === 304) assert.equal(response.body, null);
+		}
+	}
 });
 
 test('GET without a Range header returns the full body with 200', async () => {
@@ -746,11 +820,76 @@ test('GET honors Range when If-Range matches', async () => {
 	assert.equal(await response.text(), '0123');
 });
 
+test('GET never splices a newer version into an If-Range download', async () => {
+	let original = createRangeObject(6, 'AAAAAA', '"a"');
+	let next = createRangeObject(6, 'BBBBBB', '"b"');
+	let response = await handleGet(request('GET', 'file.bin', { Range: 'bytes=3-', 'If-Range': '"a"' }), {
+		async head() {
+			return original;
+		},
+		async get(key, options = {}) {
+			if (options.range) {
+				return { ...next, range: { offset: 3, length: 3 }, body: new Response('BBB').body };
+			}
+			return { ...next, body: new Response(next.body).body };
+		},
+	});
+	assert.equal(response.status, 200);
+	assert.equal(response.headers.get('Content-Range'), null);
+	assert.equal(response.headers.get('ETag'), '"b"');
+	assert.equal(await response.text(), 'BBBBBB');
+});
+
+test('If-Range does not mistake a cached HEAD for a file deleted before GET', async () => {
+	let bucket = createBucket([createObject('file.bin', { bodyText: 'abcdef', etag: 'abc' })]);
+	let get = bucket.get;
+	bucket.get = async (key, options) => {
+		await bucket.delete(key);
+		return get(key, options);
+	};
+	for (let validator of ['"abc"', 'Mon, 01 Jan 2024 00:00:00 GMT']) {
+		bucket.objects.set('file.bin', createObject('file.bin', { bodyText: 'abcdef', etag: 'abc' }));
+		let response = await dispatchHandler(
+			request('GET', 'file.bin', { Range: 'bytes=2-', 'If-Range': validator }),
+			bucket,
+		);
+		assert.equal(response.status, 404);
+		assert.equal(response.headers.get('Content-Range'), null);
+	}
+});
+
+test('If-Range requires an exact date or strong ETag for GET and HEAD', async () => {
+	let object = createRangeObject(6, 'abcdef');
+	object.uploaded = new Date('2024-01-01T00:00:00.999Z');
+	let bucket = {
+		async head() {
+			return object;
+		},
+		async get(key, options = {}) {
+			if (options.range) return { ...object, range: { offset: 3, length: 3 }, body: new Response('def').body };
+			return { ...object, body: new Response('abcdef').body };
+		},
+	};
+	for (let [validator, expected] of [
+		['Mon, 01 Jan 2024 00:00:01 GMT', 200],
+		['Mon, 01 Jan 2024 00:00:00 GMT', 206],
+		['W/"abc"', 200],
+		['invalid', 200],
+	]) {
+		for (let handler of [handleGet, handleHead]) {
+			let method = handler === handleGet ? 'GET' : 'HEAD';
+			let response = await handler(request(method, 'file.bin', { Range: 'bytes=3-', 'If-Range': validator }), bucket);
+			assert.equal(response.status, expected, `${method} ${validator}`);
+			assert.equal(await response.text(), method === 'HEAD' ? '' : expected === 206 ? 'def' : 'abcdef');
+		}
+	}
+});
+
 test('HEAD reports the same Range decision as GET', async () => {
 	let object = createRangeObject(10, '0123456789');
 	let bucket = {
-		async get() {
-			return { ...object, range: { offset: 0, length: 4 }, body: new Response(object.body.slice(0, 4)).body };
+		async head() {
+			return object;
 		},
 	};
 

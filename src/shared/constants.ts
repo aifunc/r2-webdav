@@ -42,6 +42,11 @@ export const CORS_ALLOW_HEADERS = [
 	'destination',
 	'range',
 	'if',
+	'if-match',
+	'if-none-match',
+	'if-modified-since',
+	'if-unmodified-since',
+	'if-range',
 	'lock-token',
 	'timeout',
 ];
@@ -53,6 +58,7 @@ export const CORS_EXPOSE_HEADERS = [
 	'last-modified',
 	'location',
 	'date',
+	'accept-ranges',
 	'content-range',
 	'lock-token',
 ];

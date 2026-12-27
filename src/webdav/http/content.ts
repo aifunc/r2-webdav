@@ -3,7 +3,7 @@ import { listCollectionChildren, resolveResource } from '../../domain/storage';
 import { DEFAULT_SIDECAR_CONFIG } from '../../shared/sidecar';
 import type { SidecarConfig } from '../../shared/types';
 import { escapeXml } from '../xml';
-import { buildResourceVersionHeaders, createTextResponse } from './shared';
+import { buildResourceVersionHeaders, checkPreconditions, createTextResponse, httpDate, validTagList } from './shared';
 
 const OBJECT_RESPONSE_METADATA_HEADERS = [
 	{
@@ -64,7 +64,7 @@ function isR2ObjectBody(object: R2Object | R2ObjectBody): object is R2ObjectBody
 }
 
 function buildObjectResponseHeaders(
-	object: R2ObjectBody,
+	object: R2Object,
 	rangeOffset: number,
 	rangeEnd: number,
 	partial: boolean,
@@ -204,76 +204,53 @@ function resolveByteRange(range: ByteRange, size: number): { offset: number; len
 	return { offset: range.first, length: end - range.first + 1 };
 }
 
-type IfRangeValidator = { etag: string } | { date: number };
-
-function parseIfRangeHeader(header: string | null): IfRangeValidator | null {
-	if (header === null) {
-		return null;
-	}
-
-	let value = header.trim();
-	if (value === '') {
-		return null;
-	}
-	if (value.startsWith('"') || value.startsWith('W/')) {
-		return { etag: value };
-	}
-
-	let timestamp = Date.parse(value);
-	return Number.isFinite(timestamp) ? { date: timestamp } : null;
+function ifRangeMatches(value: string | null, object: R2Object): boolean {
+	if (value === null || value === (object.httpEtag || `"${object.etag}"`)) return true;
+	let date = httpDate(value);
+	return date !== null && Math.floor(object.uploaded.getTime() / 1000) === date / 1000;
 }
 
-function ifRangeMatches(
-	validator: IfRangeValidator,
-	resource: Pick<R2Object, 'etag' | 'httpEtag' | 'uploaded'>,
-): boolean {
-	if ('etag' in validator) {
-		if (validator.etag.startsWith('W/')) {
-			return false;
-		}
-		return validator.etag === (resource.httpEtag || `"${resource.etag}"`);
+// R2 只负责在条件不满足时省掉正文；状态码和条件优先级由实际返回的元数据决定。
+function readCondition(headers: Headers): R2Conditional | Headers | Response | undefined {
+	let match = headers.get('If-Match');
+	let noneMatch = headers.get('If-None-Match');
+	if (match !== null || noneMatch !== null) {
+		if (!validTagList(match) || !validTagList(noneMatch)) return createTextResponse('badRequest');
+		let tags = new Headers();
+		if (match !== null) tags.set('If-Match', match);
+		if (noneMatch !== null) tags.set('If-None-Match', noneMatch);
+		return tags;
 	}
-
-	return Math.floor(resource.uploaded.getTime() / 1000) <= Math.floor(validator.date / 1000);
-}
-
-async function negotiateRequestRange(
-	request: Request,
-	bucket: R2Bucket,
-	resourcePath: string,
-): Promise<{ range: ByteRange | null; missing: boolean }> {
-	let range = parseByteRangeHeader(request.headers.get('Range'));
-	if (range === undefined) {
-		range = null;
-	}
-
-	let validator = range === null ? null : parseIfRangeHeader(request.headers.get('If-Range'));
-	if (range !== null && validator !== null) {
-		let meta = await bucket.head(resourcePath);
-		if (meta === null) {
-			return { range: null, missing: true };
-		}
-		if (!ifRangeMatches(validator, meta)) {
-			range = null;
-		}
-	}
-
-	return { range, missing: false };
-}
-
-function buildGetOptions(request: Request, range: ByteRange | null): R2GetOptions {
-	return range === null ? { onlyIf: request.headers } : { onlyIf: request.headers, range: request.headers };
+	// R2 的 before/after 可按毫秒作严格比较。以 HTTP 秒的开闭边界构造过滤条件。
+	let before = httpDate(headers.get('If-Unmodified-Since'));
+	if (before !== null) return { uploadedBefore: new Date(before + 1000) };
+	let after = httpDate(headers.get('If-Modified-Since'));
+	return after === null ? undefined : { uploadedAfter: new Date(after + 999) };
 }
 
 function getUnsatisfiableRangeResponse(size: number): Response {
 	return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${size}` } });
 }
 
-async function renderDirectoryListing(
+async function readDirectory(
+	request: Request,
 	bucket: R2Bucket,
 	resourcePath: string,
 	sidecarConfig: SidecarConfig,
 ): Promise<Response> {
+	// HTML 目录没有稳定的实体标签，不能用标记对象的版本代表整个列表。
+	let match = request.headers.get('If-Match');
+	let none = request.headers.get('If-None-Match');
+	if (!validTagList(match) || !validTagList(none)) return new Response(null, { status: 400 });
+	let failedMatch = match !== null && match !== '*';
+	if (request.method === 'HEAD' || failedMatch || none === '*') {
+		if (resourcePath && !(await resolveResource(bucket, resourcePath, sidecarConfig))?.isCollection) {
+			return new Response(null, { status: 404 });
+		}
+		if (failedMatch) return new Response(null, { status: 412 });
+		if (none === '*') return new Response(null, { status: 304 });
+		return new Response(null, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+	}
 	if (resourcePath !== '') {
 		let resolved = await resolveResource(bucket, resourcePath, sidecarConfig);
 		if (resolved === null || !resolved.isCollection) {
@@ -302,80 +279,25 @@ export async function handleHead(
 	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
 ): Promise<Response> {
 	let resourcePath = makeResourcePath(request);
+	if (hasTrailingSlashPath(request)) return readDirectory(request, bucket, resourcePath, sidecarConfig);
+	if (!validTagList(request.headers.get('If-Match')) || !validTagList(request.headers.get('If-None-Match'))) {
+		return new Response(null, { status: 400 });
+	}
 
-	if (hasTrailingSlashPath(request)) {
-		if (resourcePath !== '') {
-			let resolved = await resolveResource(bucket, resourcePath, sidecarConfig);
-			if (resolved === null || !resolved.isCollection) {
-				return createTextResponse('notFound');
-			}
-		}
+	let object = await bucket.head(resourcePath);
+	if (!object) return new Response(null, { status: 404 });
+	let condition = checkPreconditions(request, object);
+	if (condition) return condition;
+	let range = parseByteRangeHeader(request.headers.get('Range'));
+	if (range && ifRangeMatches(request.headers.get('If-Range'), object)) {
+		let part = resolveByteRange(range, object.size);
+		if (!part) return getUnsatisfiableRangeResponse(object.size);
 		return new Response(null, {
-			status: 200,
-			headers: { 'Content-Type': 'text/html; charset=utf-8' },
+			status: 206,
+			headers: buildObjectResponseHeaders(object, part.offset, part.offset + part.length - 1, true),
 		});
 	}
-
-	let hasConditionals =
-		request.headers.has('If-None-Match') ||
-		request.headers.has('If-Modified-Since') ||
-		request.headers.has('If-Match') ||
-		request.headers.has('If-Unmodified-Since');
-
-	if (!hasConditionals && !request.headers.has('Range')) {
-		let object = await bucket.head(resourcePath);
-		if (object === null) {
-			return createTextResponse('notFound');
-		}
-		return new Response(null, {
-			status: 200,
-			headers: buildObjectResponseHeaders(object as R2ObjectBody, 0, object.size - 1, false),
-		});
-	}
-
-	let { range, missing } = await negotiateRequestRange(request, bucket, resourcePath);
-	if (missing) {
-		return createTextResponse('notFound');
-	}
-
-	let object = await bucket.get(resourcePath, buildGetOptions(request, range));
-	if (object === null) {
-		if (range === null) {
-			return createTextResponse('notFound');
-		}
-		let meta = await bucket.head(resourcePath);
-		if (meta === null) {
-			return createTextResponse('notFound');
-		}
-		if (resolveByteRange(range, meta.size) === null) {
-			return getUnsatisfiableRangeResponse(meta.size);
-		}
-		return createTextResponse('preconditionFailed');
-	}
-	if (!isR2ObjectBody(object)) {
-		if (request.headers.has('If-None-Match') || request.headers.has('If-Modified-Since')) {
-			return new Response(null, { status: 304, headers: buildResourceVersionHeaders(object) });
-		}
-		return createTextResponse('preconditionFailed');
-	}
-
-	let partial = false;
-	let { rangeOffset, rangeEnd } = calcContentRange(object);
-	if (range !== null) {
-		if (resolveByteRange(range, object.size) === null) {
-			return getUnsatisfiableRangeResponse(object.size);
-		}
-		partial = object.range !== undefined;
-	}
-	if (!partial) {
-		rangeOffset = 0;
-		rangeEnd = object.size - 1;
-	}
-
-	return new Response(null, {
-		status: partial ? 206 : 200,
-		headers: buildObjectResponseHeaders(object, rangeOffset, rangeEnd, partial),
-	});
+	return new Response(null, { headers: buildObjectResponseHeaders(object, 0, object.size - 1, false) });
 }
 
 export async function handleGet(
@@ -384,50 +306,43 @@ export async function handleGet(
 	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
 ): Promise<Response> {
 	let resourcePath = makeResourcePath(request);
+	if (hasTrailingSlashPath(request)) return readDirectory(request, bucket, resourcePath, sidecarConfig);
+	let conditionFilter = readCondition(request.headers);
+	if (conditionFilter instanceof Response) return conditionFilter;
 
-	if (hasTrailingSlashPath(request)) {
-		return renderDirectoryListing(bucket, resourcePath, sidecarConfig);
-	}
-
-	let { range, missing } = await negotiateRequestRange(request, bucket, resourcePath);
-	if (missing) {
-		return createTextResponse('notFound');
-	}
-
-	let object = await bucket.get(resourcePath, buildGetOptions(request, range));
-
-	if (object === null) {
-		if (range === null) {
-			return createTextResponse('notFound');
-		}
+	let range = parseByteRangeHeader(request.headers.get('Range')) ?? null;
+	let validator = range && request.headers.get('If-Range');
+	let etag: string | undefined;
+	if (range && validator !== null) {
 		let meta = await bucket.head(resourcePath);
-		if (meta === null) {
-			return createTextResponse('notFound');
-		}
-		if (resolveByteRange(range, meta.size) === null) {
-			return getUnsatisfiableRangeResponse(meta.size);
-		}
-		return createTextResponse('preconditionFailed');
+		if (!meta) return createTextResponse('notFound');
+		if (ifRangeMatches(validator, meta)) {
+			if (!resolveByteRange(range, meta.size)) {
+				return checkPreconditions(request, meta) ?? getUnsatisfiableRangeResponse(meta.size);
+			}
+			etag = meta.etag;
+		} else range = null;
 	}
-	if (!isR2ObjectBody(object)) {
-		if (request.headers.has('If-None-Match') || request.headers.has('If-Modified-Since')) {
-			return new Response(null, { status: 304, headers: buildResourceVersionHeaders(object) });
-		}
-		return createTextResponse('preconditionFailed');
+	let onlyIf = etag === undefined ? conditionFilter : { etagMatches: etag };
+	let object: R2Object | null = await bucket.get(resourcePath, range ? { onlyIf, range: request.headers } : { onlyIf });
+	// HEAD 与 GET 不是同一快照。版本切换只允许重新读取一次完整对象，绝不拼接两版数据。
+	if (etag !== undefined && object && (object.etag !== etag || !ifRangeMatches(validator, object))) {
+		if (isR2ObjectBody(object)) await object.body.cancel();
+		range = null;
+		object = await bucket.get(resourcePath, { onlyIf: conditionFilter });
 	}
+	// 已确认范围可读时，GET 的 null 表示对象已消失，不能再使用请求缓存中的旧 HEAD。
+	if (!object && range && etag === undefined) object = await bucket.head(resourcePath);
+	if (!object) return createTextResponse('notFound');
+	let condition = checkPreconditions(request, object);
+	if (condition || (range && !resolveByteRange(range, object.size))) {
+		if (isR2ObjectBody(object)) await object.body.cancel?.();
+		return condition ?? getUnsatisfiableRangeResponse(object.size);
+	}
+	if (!isR2ObjectBody(object)) return createTextResponse('preconditionFailed');
 
-	let partial = false;
-	let { rangeOffset, rangeEnd } = calcContentRange(object);
-	if (range !== null) {
-		if (resolveByteRange(range, object.size) === null) {
-			return getUnsatisfiableRangeResponse(object.size);
-		}
-		partial = object.range !== undefined;
-	}
-	if (!partial) {
-		rangeOffset = 0;
-		rangeEnd = object.size - 1;
-	}
+	let partial = range !== null && object.range !== undefined;
+	let { rangeOffset, rangeEnd } = partial ? calcContentRange(object) : { rangeOffset: 0, rangeEnd: object.size - 1 };
 
 	return new Response(object.body, {
 		status: partial ? 206 : 200,

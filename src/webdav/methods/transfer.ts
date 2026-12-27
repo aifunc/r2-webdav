@@ -132,7 +132,7 @@ export async function handleCopy(
 	if (sourcePreconditionResponse !== null) {
 		return sourcePreconditionResponse;
 	}
-	let destinationPreconditionResponse = assertUnmodifiedSince(request, destinationObject);
+	let destinationPreconditionResponse = assertUnmodifiedSince(request, destinationObject, 'destination');
 	if (destinationPreconditionResponse !== null) {
 		return destinationPreconditionResponse;
 	}
@@ -275,7 +275,7 @@ export async function handleMove(
 	if (sourcePreconditionResponse !== null) {
 		return sourcePreconditionResponse;
 	}
-	let destinationPreconditionResponse = assertUnmodifiedSince(request, destinationObject);
+	let destinationPreconditionResponse = assertUnmodifiedSince(request, destinationObject, 'destination');
 	if (destinationPreconditionResponse !== null) {
 		return destinationPreconditionResponse;
 	}
