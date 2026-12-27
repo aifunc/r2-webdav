@@ -33,6 +33,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Run unit tests
+        run: npm run test:unit
+
+      - name: Check types and formatting
+        run: npm run check
+
       - name: Audit dependencies
         run: npm audit --audit-level=high
 
@@ -71,7 +77,10 @@ jobs:
 
       - name: Print Wrangler log on failure
         if: failure()
-        run: cat /tmp/wrangler.log
+        run: |
+          if [ -f /tmp/wrangler.log ]; then
+            cat /tmp/wrangler.log
+          fi
 
       - name: Stop Wrangler
         if: always()
