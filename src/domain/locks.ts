@@ -3,6 +3,7 @@ import {
 	LOCK_METADATA_KEYS,
 	LOCK_RECORDS_METADATA_KEY,
 	MAX_LOCK_TIMEOUT,
+	MUTATION_GUARD_LEASE_MS,
 	VALID_LOCK_DEPTHS,
 } from '../shared/constants';
 import { escapeXml } from '../shared/escape';
@@ -779,10 +780,10 @@ export async function assertRecursiveDeletePermission(
 	return null;
 }
 
-const LOCK_MUTATION_GUARD_LEASE_MS = 120_000;
 const LOCK_MUTATION_GUARD_RETRY_MS = 15;
 const LOCK_MUTATION_GUARD_ATTEMPTS = 40;
 const LOCK_MUTATION_GUARD_RENEW_MS = 30_000;
+const GUARD_RPC_TIMEOUT_MS = 5_000;
 
 type LockMutationGuardMode = 'shared' | 'exclusive';
 
@@ -811,7 +812,7 @@ export interface LockMutationGuard {
 	isLost(): boolean;
 }
 
-export type LockMutationGuardResult = LockMutationGuard | 'capacity' | null;
+export type LockMutationGuardResult = LockMutationGuard | 'unavailable' | null;
 
 export class LockMutationGuardLostError extends Error {
 	constructor() {
@@ -893,7 +894,7 @@ async function tryAcquireLockMutationGuard(
 	token: string,
 ): Promise<R2Object | null> {
 	let { current, record } = await readLockMutationGuard(bucket, request.key);
-	let expiresAt = Date.now() + LOCK_MUTATION_GUARD_LEASE_MS;
+	let expiresAt = Date.now() + MUTATION_GUARD_LEASE_MS;
 
 	if (request.mode === 'shared') {
 		if (record.exclusive !== null) {
@@ -960,60 +961,84 @@ function buildMutationGuardPathRequests(paths: string[], includeRoot: boolean): 
 	return [...modes].map(([path, mode]) => ({ path, mode }));
 }
 
+async function sendGuardRequest(
+	stub: DurableObjectStub,
+	action: 'acquire' | 'renew' | 'release',
+	payload: { requests: LockMutationGuardPathRequest[] } | { token: string },
+): Promise<{ status: number; token?: unknown } | null> {
+	let deadline = Date.now() + GUARD_RPC_TIMEOUT_MS;
+	let controller = new AbortController();
+	let send = async () => {
+		let response = await stub.fetch(`https://mutation-guard/${action}`, {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify(payload),
+			signal: controller.signal,
+		});
+		if (controller.signal.aborted) return null;
+		let status = response.status;
+		if (action !== 'acquire' || status !== 200) return { status };
+		let body = (await response.json()) as { token?: unknown } | null;
+		return { status, token: body?.token };
+	};
+	let timer: ReturnType<typeof setTimeout>;
+	// 申请与读取令牌共用一次超时；即使传输忽略 abort，所有守卫 RPC 也能有界结束。
+	let timeout = new Promise<null>((resolve) => {
+		timer = setTimeout(() => {
+			resolve(null);
+			controller.abort();
+		}, GUARD_RPC_TIMEOUT_MS);
+	});
+	try {
+		let response = await Promise.race([send(), timeout]);
+		// 定时器可能晚于回包被调度，不能靠它单独判断是否已超时。
+		return Date.now() >= deadline ? null : response;
+	} catch {
+		return null;
+	} finally {
+		clearTimeout(timer!);
+	}
+}
+
 async function acquireDurableObjectMutationGuards(
 	namespace: DurableObjectNamespace,
 	paths: string[],
 ): Promise<LockMutationGuardResult> {
 	let requests = buildMutationGuardPathRequests(paths, true);
-	let stub = namespace.get(namespace.idFromName('global'));
 	try {
-		let response = await stub.fetch('https://mutation-guard/acquire', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ requests }),
-		});
-		if (response.status === 503) {
-			return 'capacity';
-		}
-		if (!response.ok) {
-			return null;
-		}
-		let body = (await response.json()) as { token?: unknown };
-		if (typeof body.token !== 'string') {
-			return null;
-		}
-		let lost = false;
+		let stub = namespace.get(namespace.idFromName('global'));
+		// 从发出请求起算，不能把 DO 回包耗时也当作有效租期。
+		let expiresAt = Date.now() + MUTATION_GUARD_LEASE_MS;
+		let response = await sendGuardRequest(stub, 'acquire', { requests });
+		if (response?.status === 409) return null;
+		let token = response?.token;
+		if (typeof token !== 'string' || !token.trim()) return 'unavailable';
 		let stopped = false;
+		function isLost(): boolean {
+			if (Date.now() >= expiresAt) stopped = true;
+			return stopped;
+		}
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let renew = async (): Promise<boolean> => {
-			for (let attempt = 0; attempt < 3; attempt += 1) {
-				try {
-					let response = await stub.fetch('https://mutation-guard/renew', {
-						method: 'POST',
-						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({ token: body.token }),
-					});
-					if (response.ok) {
-						return true;
-					}
-					if (response.status === 404) {
-						return false;
-					}
-				} catch {}
-				await waitForLockMutationGuard(250);
+			for (let attempt = 0; attempt < 3 && !isLost(); attempt += 1) {
+				let startedAt = Date.now();
+				let status = (await sendGuardRequest(stub, 'renew', { token }))?.status;
+				if (isLost() || status === 404) return false;
+				if (status === 204) {
+					expiresAt = startedAt + MUTATION_GUARD_LEASE_MS;
+					return true;
+				}
+				if (attempt < 2 && !isLost()) await waitForLockMutationGuard(250);
 			}
 			return false;
 		};
 		let scheduleRenewal = (): void => {
-			if (stopped) {
+			if (isLost()) {
 				return;
 			}
 			timer = setTimeout(async () => {
-				if (stopped) {
-					return;
-				}
 				if (!(await renew())) {
-					lost = true;
+					stopped = true;
 					return;
 				}
 				scheduleRenewal();
@@ -1023,23 +1048,17 @@ async function acquireDurableObjectMutationGuards(
 		scheduleRenewal();
 
 		return {
-			isLost: (): boolean => lost,
+			isLost,
 			async release(): Promise<void> {
 				stopped = true;
 				if (timer !== undefined) {
 					clearTimeout(timer);
 				}
-				try {
-					await stub.fetch('https://mutation-guard/release', {
-						method: 'POST',
-						headers: { 'Content-Type': 'application/json' },
-						body: JSON.stringify({ token: body.token }),
-					});
-				} catch {}
+				await sendGuardRequest(stub, 'release', { token });
 			},
 		};
 	} catch {
-		return null;
+		return 'unavailable';
 	}
 }
 
@@ -1075,6 +1094,7 @@ async function acquireLockMutationGuards(
 
 	let token = crypto.randomUUID();
 	let acquired: LockMutationGuardRequest[] = [];
+	let expiresAt = Date.now() + MUTATION_GUARD_LEASE_MS;
 	for (let request of requests) {
 		let stored: R2Object | null = null;
 		for (let attempt = 0; attempt < LOCK_MUTATION_GUARD_ATTEMPTS; attempt += 1) {
@@ -1094,8 +1114,9 @@ async function acquireLockMutationGuards(
 	}
 
 	return {
-		isLost: (): boolean => false,
+		isLost: () => Date.now() >= expiresAt,
 		async release(): Promise<void> {
+			expiresAt = 0;
 			for (let request of acquired.reverse()) {
 				await releaseLockMutationGuard(bucket, request, token);
 			}

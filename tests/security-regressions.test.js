@@ -433,6 +433,19 @@ test('lock mutation guard serializes acquisition and can be released', async () 
 	await third.release();
 });
 
+test('the local R2 guard also stops accepting writes on expiry and release', async (t) => {
+	t.mock.timers.enable({ apis: ['Date'] });
+	const bucket = createConditionalBucket();
+	const first = await acquireResourceMutationGuard(bucket, 'docs/file');
+	t.mock.timers.setTime(120_000);
+	const second = await acquireResourceMutationGuard(bucket, 'docs/file');
+	assert.equal(second.isLost(), false);
+	assert.equal(first.isLost(), true);
+	await first.release();
+	await second.release();
+	assert.equal(second.isLost(), true);
+});
+
 test('dispatch guards both source and destination for COPY', async () => {
 	let bucket = createConditionalBucket();
 	let destinationGuard = await acquireResourceMutationGuard(bucket, 'docs/target.txt');

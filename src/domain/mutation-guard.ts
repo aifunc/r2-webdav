@@ -1,3 +1,4 @@
+import { MUTATION_GUARD_LEASE_MS } from '../shared/constants';
 import type { Env } from '../shared/types';
 
 const GUARD_KEY_PREFIX = 'guard:';
@@ -6,7 +7,6 @@ const MAX_GUARD_PATH_LENGTH = 1024;
 const MAX_GUARD_PATH_CHARS = 32 * 1024;
 const MAX_ACTIVE_TOKENS = 256;
 const MAX_ACTIVE_ENTRIES = 4096;
-const GUARD_LEASE_MS = 120_000;
 const GUARD_ALARM_DELAY_MS = 60_000;
 
 type GuardMode = 'shared' | 'exclusive';
@@ -151,38 +151,24 @@ export class MutationGuardDurableObject {
 			return new Response('Bad Request', { status: 400 });
 		}
 
-		let result: { token: string } | 'locked' | 'capacity' | null = null;
-		await this.state.blockConcurrencyWhile(async () => {
+		let result = await this.state.blockConcurrencyWhile(async () => {
 			let now = Date.now();
 			let records = await this.listRecords(now);
 			let active = flattenGuardRequests(records);
 			if (hasConflict(active, requests)) {
-				result = 'locked';
-				return;
+				return new Response('Locked', { status: 409 });
 			}
 			if (records.length + 1 > MAX_ACTIVE_TOKENS || active.length + requests.length > MAX_ACTIVE_ENTRIES) {
-				result = 'capacity';
-				return;
+				return new Response('Guard capacity exceeded', { status: 503 });
 			}
 
 			let token = crypto.randomUUID();
-			let record: GuardRecord = { token, expiresAt: now + GUARD_LEASE_MS, requests };
+			let record: GuardRecord = { token, expiresAt: now + MUTATION_GUARD_LEASE_MS, requests };
 			await this.state.storage.put(`${GUARD_KEY_PREFIX}${token}`, record);
 			await this.state.storage.setAlarm(now + GUARD_ALARM_DELAY_MS);
-			result = { token };
+			return Response.json({ token });
 		});
-
-		if (result === 'locked') {
-			return new Response('Locked', { status: 409 });
-		}
-		if (result === 'capacity') {
-			return new Response('Guard capacity exceeded', { status: 503 });
-		}
-		let token = (result as { token?: unknown } | null)?.token;
-		if (typeof token !== 'string') {
-			return new Response('Locked', { status: 409 });
-		}
-		return Response.json({ token });
+		return result ?? new Response('Guard unavailable', { status: 503 });
 	}
 
 	private async renew(request: Request): Promise<Response> {
@@ -197,7 +183,7 @@ export class MutationGuardDurableObject {
 			if (!isGuardRecord(record) || record.expiresAt <= Date.now()) {
 				return;
 			}
-			record.expiresAt = Date.now() + GUARD_LEASE_MS;
+			record.expiresAt = Date.now() + MUTATION_GUARD_LEASE_MS;
 			await this.state.storage.put(`${GUARD_KEY_PREFIX}${token}`, record);
 			renewed = true;
 		});

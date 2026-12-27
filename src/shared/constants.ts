@@ -1,5 +1,6 @@
 export const DEFAULT_LOCK_TIMEOUT = 3600;
 export const MAX_LOCK_TIMEOUT = 7 * 24 * 60 * 60;
+export const MUTATION_GUARD_LEASE_MS = 120_000;
 export const PROPFIND_MAX_ENTRIES = 5000;
 export const DIRECTORY_TRANSFER_CONCURRENCY = 4;
 export const VALID_LOCK_DEPTHS = ['0', 'infinity'] as const;

@@ -98,7 +98,7 @@ export async function dispatchHandler(
 			}
 		}
 		let guard = await acquireResourceMutationGuards(bucket, resourcePaths, sidecarConfig, mutationGuard);
-		if (guard === 'capacity') {
+		if (guard === 'unavailable') {
 			return createTextResponse('unavailable');
 		}
 		if (guard === null) {
