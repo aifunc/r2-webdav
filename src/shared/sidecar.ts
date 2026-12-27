@@ -1,6 +1,7 @@
+import { DEFAULT_SIDECAR_PREFIX, resolveSidecarPrefix } from './sidecar-format.js';
 import type { Env, SidecarConfig } from './types';
 
-export const DEFAULT_SIDECAR_PREFIX = '.__sidecar__';
+export { DEFAULT_SIDECAR_PREFIX };
 export const DEFAULT_SIDECAR_CONFIG = { sidecarPrefix: DEFAULT_SIDECAR_PREFIX };
 
 export function getSidecarPrefix(sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG): string {
@@ -8,7 +9,5 @@ export function getSidecarPrefix(sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_
 }
 
 export function resolveSidecarConfig(env: Pick<Env, 'SIDECAR_PREFIX'> | { SIDECAR_PREFIX?: string }): SidecarConfig {
-	let candidate = env.SIDECAR_PREFIX?.replace(/^\/+|\/+$/g, '');
-	let sidecarPrefix = candidate && candidate.startsWith('.') ? candidate : DEFAULT_SIDECAR_PREFIX;
-	return { sidecarPrefix };
+	return { sidecarPrefix: resolveSidecarPrefix(env.SIDECAR_PREFIX) };
 }

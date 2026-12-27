@@ -675,6 +675,42 @@ test('PUT accepts a parent collection created by MKCOL sidecar state', async () 
 	assert.equal(bucket.objects.has('parent/file.txt'), true);
 });
 
+test('PUT cancels unused inline ancestor bodies without waiting for stream cleanup', async () => {
+	const parents = Array.from({ length: 39 }, (_, i) => 'a/'.repeat(i + 1).slice(0, -1));
+	const file = `${parents.at(-1)}/file.txt`;
+	const bodyText = '{"kind":"directory"}';
+	const bucket = createTrackingBucket([
+		createObject(file),
+		...parents.map((parent) =>
+			createObject(`.__sidecar__/${parent}.json`, {
+				bodyText,
+				customMetadata: { [SIDECAR_INLINE_METADATA_KEY]: bodyText },
+			}),
+		),
+	]);
+	const get = bucket.get;
+	let cancelled = 0;
+	bucket.get = async (key) => {
+		const object = await get(key);
+		if (!object) return null;
+		object.body = new ReadableStream({
+			cancel() {
+				cancelled++;
+				if (cancelled === 1) throw new Error('stream already disconnected');
+				return new Promise(() => {});
+			},
+		});
+		return object;
+	};
+
+	const response = await dispatchHandler(
+		new Request(`http://example.com/${file}`, { method: 'PUT', body: 'x' }),
+		bucket,
+	);
+	assert.equal(response.status, 204);
+	assert.equal(cancelled, parents.length);
+});
+
 test('PUT returns ETag and Last-Modified headers for stored objects', async () => {
 	const bucket = createTrackingBucket();
 	const request = new Request('http://example.com/file.txt', {

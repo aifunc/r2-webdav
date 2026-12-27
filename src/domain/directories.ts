@@ -1,7 +1,15 @@
 import { DEAD_PROPERTY_PREFIX } from '../shared/constants.js';
 import { DEFAULT_SIDECAR_CONFIG, getSidecarPrefix } from '../shared/sidecar';
+import {
+	discardUnreadBody,
+	isDeadProperty,
+	isLockDetails,
+	isPlainObject,
+	putSidecarBody,
+	sidecarResourcePath,
+	SIDECAR_INLINE_METADATA_KEY,
+} from '../shared/sidecar-format.js';
 import type {
-	DeadProperty,
 	DirectorySidecar,
 	FileSidecar,
 	LegacyDirectoryMarker,
@@ -13,51 +21,10 @@ import { getLockDetails, stripLockMetadata, withLockMetadata } from './locks.js'
 import { readSidecarThroughRequestCache } from './request-cache.js';
 
 const DIRECTORY_SIDECAR_SUFFIX = '.json';
-const LOCK_SCOPES: LockDetails['scope'][] = ['exclusive', 'shared'];
-const LOCK_DEPTHS: LockDetails['depth'][] = ['0', 'infinity'];
-export const SIDECAR_INLINE_METADATA_KEY = 'sidecar';
-const SIDECAR_INLINE_METADATA_MAX_BYTES = 4096;
-const sidecarEncoder = new TextEncoder();
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-	return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
+export { SIDECAR_INLINE_METADATA_KEY };
 
 function normalizeResourcePath(resourcePath: string): string {
 	return resourcePath.replace(/^\/+|\/+$/g, '');
-}
-
-function isLockDetails(value: unknown): value is LockDetails {
-	if (!isPlainObject(value)) {
-		return false;
-	}
-
-	let scope = value.scope as LockDetails['scope'] | undefined;
-	let depth = value.depth as LockDetails['depth'] | undefined;
-
-	return (
-		typeof value.token === 'string' &&
-		(typeof value.owner === 'string' || value.owner === undefined) &&
-		typeof value.timeout === 'string' &&
-		typeof value.root === 'string' &&
-		typeof value.expiresAt === 'number' &&
-		Number.isFinite(value.expiresAt) &&
-		LOCK_SCOPES.includes(scope as LockDetails['scope']) &&
-		LOCK_DEPTHS.includes(depth as LockDetails['depth'])
-	);
-}
-
-function isDeadProperty(value: unknown): value is DeadProperty {
-	if (!isPlainObject(value)) {
-		return false;
-	}
-
-	return (
-		typeof value.namespaceURI === 'string' &&
-		typeof value.localName === 'string' &&
-		(value.prefix === null || typeof value.prefix === 'string') &&
-		typeof value.valueXml === 'string'
-	);
 }
 
 function parseDirectoryProps(value: unknown): DirectorySidecar['props'] | undefined {
@@ -131,8 +98,7 @@ export function getSidecarKey(resourcePath: string, sidecarConfig: SidecarConfig
 export const getDirectorySidecarKey = getSidecarKey;
 
 export function isSidecarKey(key: string, sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG): boolean {
-	let sidecarPrefix = getSidecarPrefix(sidecarConfig);
-	return key.startsWith(`${sidecarPrefix}/`) && key.endsWith(DIRECTORY_SIDECAR_SUFFIX);
+	return sidecarResourcePath(key, getSidecarPrefix(sidecarConfig)) !== null;
 }
 
 export const isDirectorySidecarKey = isSidecarKey;
@@ -199,13 +165,7 @@ export async function putResourceSidecar(
 	sidecar: ResourceSidecar,
 	options?: R2PutOptions,
 ): Promise<R2Object | null> {
-	let body = serializeResourceSidecar(sidecar);
-	let inlinePayload = sidecarEncoder.encode(body).byteLength <= SIDECAR_INLINE_METADATA_MAX_BYTES ? body : undefined;
-	let putOptions =
-		inlinePayload === undefined
-			? options
-			: { ...options, customMetadata: { [SIDECAR_INLINE_METADATA_KEY]: inlinePayload } };
-	return putOptions === undefined ? bucket.put(sidecarKey, body) : bucket.put(sidecarKey, body, putOptions);
+	return putSidecarBody(bucket, sidecarKey, serializeResourceSidecar(sidecar), options);
 }
 
 export type ResourceSidecarState = {
@@ -223,20 +183,43 @@ export type FileSidecarState = Omit<ResourceSidecarState, 'sidecar'> & {
 	sidecar: FileSidecar | undefined;
 };
 
-export async function readResourceSidecarState(bucket: R2Bucket, sidecarKey: string): Promise<ResourceSidecarState> {
-	return readSidecarThroughRequestCache(bucket, sidecarKey, async () => {
+export async function readResourceSidecarState(
+	bucket: R2Bucket,
+	sidecarKey: string,
+	{ metadataFirst = false, cache = true } = {},
+): Promise<ResourceSidecarState> {
+	let load = async (): Promise<ResourceSidecarState> => {
+		// 目录传输通常已在 resolveResource 中读取自身；独立调用时优先复用内联元数据。
+		if (metadataFirst) {
+			let head = await bucket.head(sidecarKey);
+			let sidecar = head && parseInlineResourceSidecar(head);
+			if (head === null || sidecar) {
+				return {
+					exists: head !== null,
+					sidecar: sidecar ?? undefined,
+					etag: head?.etag,
+					uploaded: sidecar?.uploaded ?? head?.uploaded,
+				};
+			}
+		}
 		let object = await bucket.get(sidecarKey);
 		if (object === null) {
 			return { exists: false, sidecar: undefined, etag: undefined, uploaded: undefined };
 		}
-		let sidecar = parseInlineResourceSidecar(object) ?? parseResourceSidecar(await object.text());
+		let sidecar = parseInlineResourceSidecar(object);
+		if (sidecar) {
+			discardUnreadBody(object);
+		} else {
+			sidecar = parseResourceSidecar(await object.text());
+		}
 		return {
 			exists: true,
 			sidecar,
 			etag: object.etag,
 			uploaded: sidecar?.uploaded ?? object.uploaded,
 		};
-	});
+	};
+	return cache ? readSidecarThroughRequestCache(bucket, sidecarKey, load) : load();
 }
 
 export async function readDirectorySidecarState(bucket: R2Bucket, sidecarKey: string): Promise<DirectorySidecarState> {
