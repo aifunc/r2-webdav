@@ -124,5 +124,6 @@ export async function dispatchHandler(
 		}
 	}
 
-	return handler(request, createRequestReadCacheBucket(bucket), sidecarConfig, mutationGuard);
+	// 只读枚举只消费一次各项，不保留整棵树的读取结果。LOCK/UNLOCK 在取得守卫后自行建缓存。
+	return handler(request, bucket, sidecarConfig, mutationGuard);
 }

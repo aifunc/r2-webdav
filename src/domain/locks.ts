@@ -7,11 +7,28 @@ import {
 	VALID_LOCK_DEPTHS,
 } from '../shared/constants';
 import { DEFAULT_SIDECAR_CONFIG, getSidecarPrefix } from '../shared/sidecar';
-import { getSidecarKey, isSidecarKey, parseInlineResourceSidecar, readResourceSidecarState } from './directories';
-import { decodeResourcePath, getAncestorPaths, getCollectionPrefix, getResourceHref, isCollectionObject } from './path';
-import { listAll } from './storage';
+import { sidecarResourcePath } from '../shared/sidecar-format.js';
+import { getSidecarKey, parseInlineResourceSidecar, readResourceSidecarState } from './directories';
+import {
+	decodeResourcePath,
+	getAncestorPaths,
+	getCollectionPrefix,
+	getResourceHref,
+	isCollectionObject,
+	isReservedWebdavNamespace,
+	makeResourcePath,
+} from './path';
+import {
+	type DeleteScan,
+	FILE_REMOVED_SUFFIX,
+	listAll,
+	type MoveSourceListing,
+	PENDING_MOVE_SUFFIX,
+	probeFileRemoval,
+	runBoundedTasks,
+} from './storage';
 import type { ResourceSidecarState } from './directories';
-import type { LockDetails, SidecarConfig } from '../shared/types';
+import type { LockDetails, ResourceSidecar, SidecarConfig } from '../shared/types';
 
 const LOCK_FAILURE_RESPONSES = {
 	locked: { body: 'Locked', status: 423 },
@@ -30,7 +47,7 @@ const TIMEOUT_PARSERS = [
 	(value: string, now: number): { timeout: string; expiresAt: number } | null =>
 		value.toLowerCase() === 'infinite'
 			? {
-					timeout: 'Infinite',
+					timeout: `Second-${MAX_LOCK_TIMEOUT}`,
 					expiresAt: now + MAX_LOCK_TIMEOUT * 1000,
 				}
 			: null,
@@ -111,26 +128,8 @@ function normalizeLockDetails(lockDetails: Partial<LockDetails> & Pick<LockDetai
 	};
 }
 
-function getScopedLockDetails(
-	resourcePath: string,
-	candidate: string,
-	customMetadata: Record<string, string> | undefined,
-	options: { ignoreSharedLocksOnTarget?: boolean } = {},
-): LockDetails[] {
-	return filterScopedLockDetails(resourcePath, candidate, getLockDetails(customMetadata), options);
-}
-
-function filterScopedLockDetails(
-	resourcePath: string,
-	candidate: string,
-	lockDetails: LockDetails[],
-	options: { ignoreSharedLocksOnTarget?: boolean } = {},
-): LockDetails[] {
-	return lockDetails.filter(
-		(lockDetail) =>
-			(candidate === resourcePath || lockDetail.depth === 'infinity') &&
-			!(options.ignoreSharedLocksOnTarget && candidate === resourcePath && lockDetail.scope === 'shared'),
-	);
+function scopedLocks(resourcePath: string, state: LockState): LockDetails[] {
+	return state.resourcePath === resourcePath ? state.locks : state.locks.filter((lock) => lock.depth === 'infinity');
 }
 
 export function getLockDetails(customMetadata: Record<string, string> | undefined): LockDetails[] {
@@ -165,8 +164,11 @@ export function getLockDetails(customMetadata: Record<string, string> | undefine
 	});
 }
 
-function hasMatchingLockToken(lockDetails: LockDetails[], requestLockTokens: string[]): boolean {
-	return lockDetails.some((lockDetail) => requestLockTokens.includes(lockDetail.token));
+function hasWritePermission(locks: LockDetails[], tokens: string[]): boolean {
+	return (
+		locks.some((lock) => tokens.includes(lock.token)) &&
+		locks.every((lock) => lock.scope !== 'exclusive' || tokens.includes(lock.token))
+	);
 }
 
 export function hasLockScopeConflict(lockDetails: LockDetails[], requestedScope: LockDetails['scope']): boolean {
@@ -193,42 +195,34 @@ function readMatchingSidecarLocks(
 	return { exists: true, locks: state.sidecar.locks ?? [] };
 }
 
-export async function readLockState(
-	bucket: R2Bucket,
-	resourcePath: string,
-	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
-): Promise<{
+interface LockState {
 	resourcePath: string;
 	resource: R2Object | null;
 	locks: LockDetails[];
 	sidecarKey: string | null;
-	sidecarLocks: LockDetails[];
-	objectLocks: LockDetails[];
 	sidecarExists: boolean;
-}> {
+}
+
+export async function readLockState(
+	bucket: R2Bucket,
+	resourcePath: string,
+	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
+	asAncestor = false,
+): Promise<LockState> {
 	let sidecarKey = getSidecarKey(resourcePath, sidecarConfig);
 	let [resource, sidecarState] = await Promise.all([
-		bucket.head(resourcePath),
+		resourcePath === '' ? null : bucket.head(resourcePath),
 		readResourceSidecarState(bucket, sidecarKey),
 	]);
+	// 祖先只能是集合。同名文件既不能遮住目录锁，也不能把自己的锁或 ETag 传给子路径。
+	if (asAncestor && !isCollectionObject(resource)) resource = null;
 	let effectiveSidecar = readMatchingSidecarLocks(resource, sidecarState);
-	let sidecarExists = effectiveSidecar.exists;
-	let sidecarLocks = effectiveSidecar.locks;
-	let objectLocks = getLockDetails(resource?.customMetadata);
-	if (sidecarExists) {
-		objectLocks = [];
-	} else {
-		sidecarLocks = [];
-	}
-	let locks = sidecarExists ? sidecarLocks : objectLocks;
 	return {
 		resourcePath,
 		resource,
-		locks,
-		sidecarKey: sidecarExists ? sidecarKey : null,
-		sidecarLocks,
-		objectLocks,
-		sidecarExists,
+		locks: effectiveSidecar.exists ? effectiveSidecar.locks : getLockDetails(resource?.customMetadata),
+		sidecarKey: effectiveSidecar.exists ? sidecarKey : null,
+		sidecarExists: effectiveSidecar.exists,
 	};
 }
 
@@ -236,11 +230,17 @@ export function upsertLockDetails(
 	currentLocks: LockDetails[],
 	lockDetails: LockDetails,
 	existingLock: LockDetails | undefined,
-): LockDetails[] {
+): LockDetails[] | null {
 	if (existingLock === undefined) {
 		return [...currentLocks, lockDetails];
 	}
-	return currentLocks.map((currentLock) => (currentLock.token === existingLock.token ? lockDetails : currentLock));
+	// 条件写冲突重试时必须依据本轮读取的锁，不能把已解锁或过期的令牌当成刷新成功。
+	let index = currentLocks.findIndex((lock) => lock.token === existingLock.token && lock.expiresAt > Date.now());
+	if (index === -1) return null;
+	let updated = currentLocks.slice();
+	let { root, timeout, expiresAt } = lockDetails;
+	updated[index] = { ...currentLocks[index], root, timeout, expiresAt };
+	return updated;
 }
 
 export function stripLockMetadata(customMetadata: Record<string, string> | undefined): Record<string, string> {
@@ -304,13 +304,8 @@ export function parseTimeout(timeoutHeader: string | null): { timeout: string; e
 }
 
 function getDirectRequestLockTokens(request: Request): string[] {
-	let lockTokens: string[] = [];
 	let directLockToken = request.headers.get('Lock-Token');
-	if (directLockToken) {
-		lockTokens.push(normalizeLockToken(directLockToken));
-	}
-
-	return [...new Set(lockTokens)];
+	return directLockToken ? [normalizeLockToken(directLockToken)] : [];
 }
 
 type IfHeaderStateCondition = {
@@ -397,7 +392,7 @@ function parseIfHeader(ifHeader: string | null, requestUrl: string): IfHeaderCon
 			index++;
 			let conditions: IfHeaderStateCondition[] = [];
 
-			while (index < value.length) {
+			for (;;) {
 				index = skipWhitespace(value, index);
 				if (index >= value.length) {
 					return null;
@@ -461,136 +456,121 @@ function matchConditionsBeforeLockCheck(conditions: IfHeaderStateCondition[], re
 	});
 }
 
-async function evaluateIfHeaderConditions(request: Request, bucket: R2Bucket): Promise<boolean | null> {
-	let ifHeader = request.headers.get('If');
-	if (ifHeader === null || ifHeader.trim() === '') {
-		return null;
-	}
+// 每组条件只属于标记的 URI；未标记的组始终属于原始请求路径（包括 COPY/MOVE）。
+type IfConditions = Map<string, IfHeaderStateCondition[][]>;
 
-	let conditionLists = parseIfHeader(ifHeader, request.url);
-	if (conditionLists === null || conditionLists.length === 0) {
-		return false;
+function requestConditions(request: Request): IfConditions | null {
+	let lists = parseIfHeader(request.headers.get('If'), request.url);
+	if (!lists) return null;
+	let groups: IfConditions = new Map();
+	for (let { tagPath, conditions } of lists) {
+		if (conditions.some((c) => c.kind === 'token' && c.negated && c.value.toLowerCase() !== 'dav:no-lock')) return null;
+		let path = tagPath ?? makeResourcePath(request);
+		let alternatives = groups.get(path);
+		if (alternatives) alternatives.push(conditions);
+		else groups.set(path, [conditions]);
 	}
-
-	let requestPath: string;
-	try {
-		requestPath = decodeResourcePath(new URL(request.url).pathname);
-	} catch {
-		return false;
-	}
-	let requestResource = await bucket.head(requestPath);
-	// RFC 4918 §10.4.2：只要有一个条件列表为真即可；没有标签的列表作用于 Request-URI，
-	// 带标签的列表作用于标签资源。token 条件此处先视为可满足，随后逐资源校验 token。
-	for (const { conditions, tagPath } of conditionLists) {
-		let conditionPath = tagPath === null ? requestPath : tagPath;
-		let resource = conditionPath === requestPath ? requestResource : await bucket.head(conditionPath);
-		if (matchConditionsBeforeLockCheck(conditions, resource)) {
-			return true;
-		}
-	}
-	return false;
+	return groups;
 }
 
-function collectPositiveLockTokens(conditions: IfHeaderStateCondition[]): string[] {
-	return conditions.flatMap((condition) => {
-		if (condition.kind !== 'token' || condition.negated) {
-			return [];
+// 同一 URI 的备选列表是 OR；不能拼接不同列表的 ETag 和令牌来满足条件。
+function matchingTokens(
+	lists: IfHeaderStateCondition[][],
+	resource: R2Object | null,
+	locks: LockDetails[],
+	onEtagChecked?: (etag: string | null) => void,
+): string[] | null {
+	let matched: string[] | null = null;
+	for (let conditions of lists) {
+		if (!matchConditionsBeforeLockCheck(conditions, resource)) continue;
+		let tokens = conditions.filter((c) => c.kind === 'token' && !c.negated).map((c) => normalizeLockToken(c.value));
+		if (tokens.every((token) => locks.some((lock) => lock.token === token))) {
+			matched ??= [];
+			matched.push(...tokens);
+			// 只有整组匹配（含锁令牌）才绑定版本；null 表示检查时对象不存在。
+			if (onEtagChecked && conditions.some((c) => c.kind === 'etag')) {
+				onEtagChecked(resource?.etag ?? null);
+				onEtagChecked = undefined;
+			}
 		}
+	}
+	return matched;
+}
 
-		let token = normalizeLockToken(condition.value);
-		return token === '' || token.toLowerCase() === 'dav:no-lock' ? [] : [token];
+export async function readLockChain(
+	bucket: R2Bucket,
+	path: string,
+	config: SidecarConfig,
+	ancestorsOnly = false,
+): Promise<LockState[]> {
+	let paths = getAncestorPaths(path);
+	if (ancestorsOnly) paths.shift();
+	let chain: LockState[] = new Array(paths.length);
+	// 每层最多并发一个 HEAD 和一个 GET。三路按完成顺序补位，结果仍从自身向根排列。
+	let result = await runBoundedTasks(paths, 3, async (candidate, index) => {
+		chain[index] = await readLockState(bucket, candidate, config, candidate !== path);
+		return true;
 	});
+	if (result.failed) throw result.error;
+	return chain;
 }
 
-function formatIfCondition(condition: IfHeaderStateCondition): string {
-	let prefix = condition.negated ? 'Not ' : '';
-	return `${prefix}${condition.kind === 'etag' ? `[${condition.value}]` : `<${condition.value}>`}`;
+function locksAt(chain: LockState[], index: number): LockDetails[] {
+	let path = chain[index].resourcePath;
+	return chain.slice(index).flatMap((state) => scopedLocks(path, state));
 }
 
-function isInternalDeleteTargetTag(tagPath: string | null, targetPath: string): boolean {
-	return tagPath !== null && (targetPath === '' || tagPath === targetPath || tagPath.startsWith(`${targetPath}/`));
-}
-
-/**
- * 内部 DELETE 只继承目标相关的 If 条件与锁 token。
- * 无标签的 ETag 条件属于源请求（COPY/MOVE 的源资源），内部 DELETE 的
- * Request-URI 是目标路径；若原样转发，A06 的 If 求值会拿目标 ETag 去匹配
- * 源 ETag，误报 412。无标签列表因此只保留正向锁 token。
- * 标签指向目标或目标后代的列表则原样保留，使目标 ETag 与后代锁 token 继续生效。
- */
-export function buildInternalDeleteIfHeader(
-	ifHeader: string | null,
-	requestUrl: string,
-	targetPath: string,
-): string | null {
-	let conditionLists = parseIfHeader(ifHeader, requestUrl);
-	if (conditionLists === null) {
-		return null;
-	}
-
-	let taggedConditions: string[] = [];
-	let tokens = new Map<string, string>();
-	for (const { conditions, tagPath } of conditionLists) {
-		if (tagPath !== null && isInternalDeleteTargetTag(tagPath, targetPath)) {
-			taggedConditions.push(`<${getResourceHref(tagPath, false)}>(${conditions.map(formatIfCondition).join(' ')})`);
-			continue;
+function submittedTokens(
+	groups: IfConditions,
+	chain: LockState[],
+	onEtagChecked?: (etag: string | null) => void,
+): string[] | Response {
+	let submitted: string[] = [];
+	for (let [index, state] of chain.entries()) {
+		let lists = groups.get(state.resourcePath);
+		if (!lists) continue;
+		let locks = locksAt(chain, index);
+		let tokens = matchingTokens(lists, state.resource, locks, index === 0 ? onEtagChecked : undefined);
+		if (!tokens) {
+			let missingLock = locks.length > 0 && lists.some((list) => matchConditionsBeforeLockCheck(list, state.resource));
+			return createLockFailureResponse(missingLock ? 'locked' : 'preconditionFailed');
 		}
-		for (const condition of conditions) {
-			if (condition.kind !== 'token' || condition.negated) {
-				continue;
-			}
-			let token = normalizeLockToken(condition.value);
-			if (token === '' || token.toLowerCase() === 'dav:no-lock' || tokens.has(token)) {
-				continue;
-			}
-			tokens.set(token, condition.value);
-		}
+		submitted.push(...tokens);
 	}
-
-	let tokenConditions = [...tokens.values()].map((token) => `(<${token}>)`);
-	let result = [...taggedConditions, ...tokenConditions].join(' ');
-	return result === '' ? null : result;
+	return submitted;
 }
 
-export function getRequestLockTokensForTarget(
+// 请求链之外的 ETag 条件仍然有效，但不能把这些 URI 的令牌当作当前路径的写权限。
+async function checkOtherConditions(
+	groups: IfConditions,
+	chain: LockState[],
 	request: Request,
-	requestResource: R2Object | null,
-	targetPath: string,
-	targetResource: R2Object | null,
-	options: { includeDirectTokens?: boolean } = {},
-): { unsupported: boolean; tokens: string[] } {
-	let conditionLists = parseIfHeader(request.headers.get('If'), request.url);
-	if (conditionLists === null) {
-		return { unsupported: true, tokens: [] };
-	}
-
-	let tokens = options.includeDirectTokens === false ? [] : getDirectRequestLockTokens(request);
-	for (const { conditions, tagPath } of conditionLists) {
-		if (
-			conditions.some(
-				(condition) =>
-					condition.kind === 'token' && condition.negated && condition.value.toLowerCase() !== 'dav:no-lock',
-			)
-		) {
-			return { unsupported: true, tokens: [] };
-		}
-		if (tagPath !== null && tagPath !== targetPath) {
+	bucket: R2Bucket,
+	sidecarConfig: SidecarConfig,
+): Promise<boolean> {
+	let copySource = request.method === 'COPY' ? makeResourcePath(request) : null;
+	for (let [path, lists] of groups) {
+		if (chain.some((state) => state.resourcePath === path)) continue;
+		if (isReservedWebdavNamespace(path, sidecarConfig)) return false;
+		// COPY 仅读源；仅在明确提交源令牌时读取源锁，不要求持有源写锁。
+		if (path === copySource && lists.some((list) => list.some((c) => c.kind === 'token' && !c.negated))) {
+			let source = await readLockChain(bucket, path, sidecarConfig);
+			if (!matchingTokens(lists, source[0].resource, locksAt(source, 0))) return false;
 			continue;
 		}
-
-		let resource = tagPath === null ? requestResource : targetResource;
-		if (!matchConditionsBeforeLockCheck(conditions, resource)) {
+		// 目标、父集合及递归删除的后代分别在自己的权限检查中验证令牌。
+		if (lists.some((list) => list.every((c) => c.kind === 'token') && matchConditionsBeforeLockCheck(list, null)))
 			continue;
-		}
-
-		tokens.push(...collectPositiveLockTokens(conditions));
+		let object = path ? await bucket.head(path) : null;
+		if (!lists.some((list) => matchConditionsBeforeLockCheck(list, object))) return false;
 	}
-
-	return { unsupported: false, tokens: [...new Set(tokens)] };
+	return true;
 }
 
-function getResourcePathFromSidecarKey(key: string, sidecarConfig: SidecarConfig): string {
-	return key.slice(`${getSidecarPrefix(sidecarConfig)}/`.length, -'.json'.length);
+// 仅记录实际迁移的锁，不包括源路径从祖先继承的锁。任一排他锁都比共享锁限制更严。
+function recordMoveLocks(source: MoveSourceListing, locks: LockDetails[]): void {
+	if (!locks.length || source.lockScope === 'exclusive') return;
+	source.lockScope = locks.some((lock) => lock.scope === 'exclusive') ? 'exclusive' : 'shared';
 }
 
 export async function assertLockPermission(
@@ -598,59 +578,79 @@ export async function assertLockPermission(
 	bucket: R2Bucket,
 	resourcePath: string,
 	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
-	options: { ignoreSharedLocksOnTarget?: boolean } = {},
+	options: {
+		acquire?: LockDetails['scope'];
+		membership?: 'ifMissing' | 'always';
+		onEtagChecked?: (etag: string | null) => void;
+		moveSource?: MoveSourceListing;
+		incomingLockScope?: LockDetails['scope'];
+	} = {},
 ): Promise<Response | null> {
-	let requestResource = resourcePath === '' ? null : await bucket.head(resourcePath);
-	let ifHeaderResult = await evaluateIfHeaderConditions(request, bucket);
-	if (ifHeaderResult === false) {
-		return createLockFailureResponse('preconditionFailed');
-	}
-	let ancestorStates = await Promise.all(
-		getAncestorPaths(resourcePath).map(async (candidate) => {
-			let [resource, sidecarState] = await Promise.all([
-				candidate === '' ? null : bucket.head(candidate),
-				readResourceSidecarState(bucket, getSidecarKey(candidate, sidecarConfig)),
-			]);
-			let effectiveSidecar = readMatchingSidecarLocks(resource, sidecarState);
-			return { candidate, resource, ...effectiveSidecar };
-		}),
-	);
-	let existingLockTokens = new Set<string>();
-	for (const { candidate, resource, exists, locks } of ancestorStates) {
-		let lockDetails = exists
-			? filterScopedLockDetails(resourcePath, candidate, locks, options)
-			: getScopedLockDetails(resourcePath, candidate, resource?.customMetadata, options);
-		for (const lockDetail of lockDetails) {
-			existingLockTokens.add(lockDetail.token);
-		}
-		if (lockDetails.length === 0) {
-			continue;
-		}
-
-		let requestLockTokens = getRequestLockTokensForTarget(request, requestResource, candidate, resource);
-		if (requestLockTokens.unsupported) {
+	let groups = requestConditions(request);
+	if (!groups) return createLockFailureResponse('preconditionFailed');
+	let chain = await readLockChain(bucket, resourcePath, sidecarConfig);
+	let submitted =
+		request.headers.has('Lock-Token') && resourcePath === makeResourcePath(request)
+			? getDirectRequestLockTokens(request)
+			: [];
+	if (groups.size) {
+		if (!(await checkOtherConditions(groups, chain, request, bucket, sidecarConfig))) {
 			return createLockFailureResponse('preconditionFailed');
 		}
-		if (!hasMatchingLockToken(lockDetails, requestLockTokens.tokens)) {
+		let tokens = submittedTokens(groups, chain, options.onEtagChecked);
+		if (tokens instanceof Response) return tokens;
+		submitted.push(...tokens);
+	}
+	// Depth: 0 锁保护集合的直接成员关系，不覆盖已有子文件的正文或更深层的成员。
+	let changesMembership = options.membership === 'always' || (options.membership === 'ifMissing' && !chain[0].resource);
+	// 同一资源上的共享锁只需一把；变更成员时，父集合本身还需独立授权。
+	for (let index of changesMembership && resourcePath ? [0, 1] : [0]) {
+		let locks = locksAt(chain, index);
+		if (!locks.length) continue;
+		if (index === 0 && options.acquire) {
+			if (hasLockScopeConflict(locks, options.acquire)) return createLockFailureResponse('locked');
+		} else if (!hasWritePermission(locks, submitted)) {
 			return createLockFailureResponse('locked');
 		}
 	}
 
-	// RFC 4918 §10.4.1: If 头提交的正向锁 token 必须对应一条现存锁，否则该 If 条件为假 → 412。
-	// Lock-Token 头是 UNLOCK 的操作参数而非 If 条件（§9.11），不参与此校验；
-	// 无效 token 由 handleUnlock 经 findMatchingLock 返回 409。
-	let requestLockTokens = getRequestLockTokensForTarget(request, requestResource, resourcePath, requestResource, {
-		includeDirectTokens: false,
-	});
-	if (!requestLockTokens.unsupported) {
-		for (const token of requestLockTokens.tokens) {
-			if (!existingLockTokens.has(token)) {
-				return createLockFailureResponse('preconditionFailed');
+	if (options.moveSource) recordMoveLocks(options.moveSource, chain[0].locks);
+	// 合法令牌只授权变更，不允许叠加不兼容的锁。会被覆盖的目标自身不属于祖先。
+	if (options.incomingLockScope) {
+		for (let ancestor of chain.slice(1)) {
+			if (hasLockScopeConflict(scopedLocks(resourcePath, ancestor), options.incomingLockScope)) {
+				return createLockFailureResponse('locked');
 			}
 		}
 	}
-
 	return null;
+}
+
+function createLockScanReader(bucket: R2Bucket, config: SidecarConfig, forMove = false) {
+	// 扫描不写请求缓存。仅当实体带旧锁时，两轮枚举会用到同一 sidecar；只有 MOVE 还需传输属性。
+	let mixed = new Map<string, ResourceSidecar | undefined>();
+	return {
+		async legacyLocks(object: R2Object) {
+			let locks = getLockDetails(object.customMetadata);
+			if (!locks.length) return locks;
+			let key = getSidecarKey(object.key, config);
+			let state = await readResourceSidecarState(bucket, key, { cache: false });
+			if (state.exists) {
+				let { sidecar } = state;
+				mixed.set(key, forMove || !sidecar ? sidecar : { kind: sidecar.kind, locks: sidecar.locks });
+			}
+			return readMatchingSidecarLocks(object, state).exists ? [] : locks;
+		},
+		async sidecar(object: R2Object) {
+			let inline = parseInlineResourceSidecar(object);
+			if (mixed.has(object.key)) {
+				let sidecar = mixed.get(object.key);
+				mixed.delete(object.key);
+				return inline ?? sidecar;
+			}
+			return inline ?? (await readResourceSidecarState(bucket, object.key, { cache: false })).sidecar;
+		},
+	};
 }
 
 export async function assertNoDescendantLockConflicts(
@@ -660,32 +660,23 @@ export async function assertNoDescendantLockConflicts(
 	requestedScope: LockDetails['scope'] = 'exclusive',
 ): Promise<Response | null> {
 	let prefix = getCollectionPrefix(resourcePath);
+	let reader = createLockScanReader(bucket, sidecarConfig);
 	for await (let descendant of listAll(bucket, prefix, true, ['customMetadata'])) {
-		if (descendant.key === resourcePath) {
+		if (descendant.key === resourcePath || isReservedWebdavNamespace(descendant.key, sidecarConfig)) {
 			continue;
 		}
-		let lockDetails = getLockDetails(descendant.customMetadata);
-		if (lockDetails.length === 0) {
-			continue;
-		}
-		let sidecarState = await readResourceSidecarState(bucket, getSidecarKey(descendant.key, sidecarConfig));
-		if (readMatchingSidecarLocks(descendant, sidecarState).exists) {
-			continue;
-		}
+		let lockDetails = await reader.legacyLocks(descendant);
 		if (lockDetails.some((lock) => requestedScope === 'exclusive' || lock.scope === 'exclusive')) {
 			return createLockFailureResponse('locked');
 		}
 	}
 
-	let sidecarPrefix = `${getSidecarPrefix(sidecarConfig)}/${resourcePath === '' ? '' : `${resourcePath}/`}`;
+	let reserved = getSidecarPrefix(sidecarConfig);
+	let sidecarPrefix = `${reserved}/${prefix}`;
 	for await (let object of listAll(bucket, sidecarPrefix, true, ['customMetadata'])) {
-		if (!isSidecarKey(object.key, sidecarConfig)) {
-			continue;
-		}
-		if (getResourcePathFromSidecarKey(object.key, sidecarConfig) === resourcePath) {
-			continue;
-		}
-		let sidecar = parseInlineResourceSidecar(object) ?? (await readResourceSidecarState(bucket, object.key)).sidecar;
+		let path = sidecarResourcePath(object.key, reserved);
+		if (path === null || path === resourcePath) continue;
+		let sidecar = await reader.sidecar(object);
 		if ((sidecar?.locks ?? []).some((lock) => requestedScope === 'exclusive' || lock.scope === 'exclusive')) {
 			return createLockFailureResponse('locked');
 		}
@@ -699,58 +690,94 @@ export async function assertRecursiveDeletePermission(
 	bucket: R2Bucket,
 	resourcePath: string,
 	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
-): Promise<Response | null> {
-	let lockResponse = await assertLockPermission(request, bucket, resourcePath, sidecarConfig);
-	if (lockResponse !== null) {
-		return lockResponse;
+	{
+		moveSource,
+		overwriteKeys,
+		onDescendant,
+	}: {
+		moveSource?: MoveSourceListing;
+		overwriteKeys?: Set<string>;
+		onDescendant?: (key: string) => void;
+	} = {},
+): Promise<Response | DeleteScan> {
+	// 覆盖前已检查目标及父集合，递归扫描仅补查后代，不重建请求。
+	if (!overwriteKeys) {
+		let lockResponse = await assertLockPermission(request, bucket, resourcePath, sidecarConfig, {
+			membership: 'always',
+			moveSource,
+		});
+		if (lockResponse !== null) return lockResponse;
 	}
+	let groups = requestConditions(request);
+	if (!groups) return createLockFailureResponse('preconditionFailed');
 
 	let requestResource = resourcePath === '' ? null : await bucket.head(resourcePath);
+	let reserved = getSidecarPrefix(sidecarConfig);
+	let sidecarPath = `${reserved}/${resourcePath}`;
+	// 单文件删除或移走不会改动同名目录。只探测其存在和本路径屏障，不跳过覆盖目标的检查。
+	if (!overwriteKeys && requestResource && !isCollectionObject(requestResource)) {
+		return probeFileRemoval(bucket, resourcePath, sidecarConfig, moveSource);
+	}
+
+	// 只对自身有锁的后代补查继承锁；各 URI 的 If 条件及父集合的成员授权仍分别验证。
+	let checkDescendantLocks = async (path: string, local: LockDetails[], resource?: R2Object) => {
+		let lists = groups.get(path);
+		if (!lists) return createLockFailureResponse('locked');
+		let ancestors = await readLockChain(bucket, path, sidecarConfig, true);
+		let effective = local.concat(ancestors.flatMap((state) => scopedLocks(path, state)));
+		let tokens = matchingTokens(lists, resource ?? (await bucket.head(path)), effective);
+		if (!tokens || !hasWritePermission(effective, tokens)) return createLockFailureResponse('locked');
+		if (moveSource) recordMoveLocks(moveSource, local);
+		return null;
+	};
+	let hasDescendants = false;
+	let revealedCollection = false;
 	let prefix = getCollectionPrefix(resourcePath);
-	for await (let descendant of listAll(bucket, prefix, true, ['customMetadata'])) {
-		let lockDetails = getLockDetails(descendant.customMetadata);
+	let reader = createLockScanReader(bucket, sidecarConfig, !!moveSource);
+	let include: R2ListOptions['include'] = moveSource ? ['httpMetadata', 'customMetadata'] : ['customMetadata'];
+	for await (let descendant of listAll(bucket, prefix, true, include)) {
+		if (isReservedWebdavNamespace(descendant.key, sidecarConfig)) continue;
+		hasDescendants = true;
+		moveSource?.objects.push(descendant);
+		overwriteKeys?.add(descendant.key);
+		onDescendant?.(descendant.key);
+		let lockDetails = await reader.legacyLocks(descendant);
 		if (lockDetails.length > 0) {
-			let sidecarState = await readResourceSidecarState(bucket, getSidecarKey(descendant.key, sidecarConfig));
-			if (readMatchingSidecarLocks(descendant, sidecarState).exists) {
-				continue;
-			}
-			let requestLockTokens = getRequestLockTokensForTarget(request, requestResource, descendant.key, descendant);
-			if (requestLockTokens.unsupported) {
-				return createLockFailureResponse('preconditionFailed');
-			}
-			if (!hasMatchingLockToken(lockDetails, requestLockTokens.tokens)) {
-				return createLockFailureResponse('locked');
-			}
+			let denied = await checkDescendantLocks(descendant.key, lockDetails, descendant);
+			if (denied) return denied;
 		}
 	}
 
-	let sidecarPrefix = `${getSidecarPrefix(sidecarConfig)}/${resourcePath === '' ? '' : `${resourcePath}/`}`;
-	for await (let object of listAll(bucket, sidecarPrefix, true, ['customMetadata'])) {
-		if (!isSidecarKey(object.key, sidecarConfig)) {
+	for await (let object of listAll(bucket, resourcePath ? `${sidecarPath}/` : sidecarPath, true, ['customMetadata'])) {
+		// 重放标记不是目录存在的证据。显式删除或移动目录时一并清理，不向目标复制。
+		let removedPath = sidecarResourcePath(object.key, reserved, FILE_REMOVED_SUFFIX);
+		if (removedPath !== null) {
+			if (removedPath === resourcePath) revealedCollection = true;
+			if (moveSource) (moveSource.replayKeys ??= []).push(object.key);
+			onDescendant?.(object.key);
 			continue;
 		}
-		let sidecar = parseInlineResourceSidecar(object) ?? (await readResourceSidecarState(bucket, object.key)).sidecar;
+		if (sidecarResourcePath(object.key, reserved, PENDING_MOVE_SUFFIX) !== null) {
+			if (moveSource) moveSource.pendingMove = true;
+			if (overwriteKeys) return new Response('Conflict', { status: 409 });
+		}
+		let currentPath = sidecarResourcePath(object.key, reserved);
+		if (currentPath === null) continue;
+		hasDescendants = true;
+		let sidecar = await reader.sidecar(object);
+		moveSource?.sidecars.push({ resourcePath: currentPath, sidecarKey: object.key, sidecar });
+		overwriteKeys?.add(object.key);
+		onDescendant?.(object.key);
 		let lockDetails = sidecar?.locks ?? [];
 		if (lockDetails.length === 0) {
 			continue;
 		}
 
-		let currentPath = getResourcePathFromSidecarKey(object.key, sidecarConfig);
-		let requestLockTokens = getRequestLockTokensForTarget(
-			request,
-			requestResource,
-			currentPath,
-			await bucket.head(currentPath),
-		);
-		if (requestLockTokens.unsupported) {
-			return createLockFailureResponse('preconditionFailed');
-		}
-		if (!hasMatchingLockToken(lockDetails, requestLockTokens.tokens)) {
-			return createLockFailureResponse('locked');
-		}
+		let denied = await checkDescendantLocks(currentPath, lockDetails);
+		if (denied) return denied;
 	}
 
-	return null;
+	return { hasDescendants, revealedCollection };
 }
 
 const LOCK_MUTATION_GUARD_RETRY_MS = 15;
@@ -1120,38 +1147,21 @@ export async function findMatchingLock(
 	bucket: R2Bucket,
 	resourcePath: string,
 	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
-): Promise<{ resource: R2Object | null; lockDetails: LockDetails; sidecarKey: string | null } | null> {
-	let requestResource = resourcePath === '' ? null : await bucket.head(resourcePath);
+): Promise<(LockState & { lockDetails: LockDetails }) | null> {
+	// UNLOCK 的 If 可以另带其他共享锁的条件，只有 Lock-Token 指定要移除的锁。
+	let direct = getDirectRequestLockTokens(request);
+	let groups = request.method === 'UNLOCK' ? null : requestConditions(request);
+	let chain: LockState[] = [];
 	for (const current of getAncestorPaths(resourcePath)) {
-		let [resource, sidecarState] = await Promise.all([
-			bucket.head(current),
-			readResourceSidecarState(bucket, getSidecarKey(current, sidecarConfig)),
-		]);
-		let effectiveSidecar = readMatchingSidecarLocks(resource, sidecarState);
-		let requestLockTokens = getRequestLockTokensForTarget(request, requestResource, current, resource);
-		if (requestLockTokens.unsupported) {
-			return null;
-		}
-		if (!effectiveSidecar.exists) {
-			let lockDetails = getScopedLockDetails(resourcePath, current, resource?.customMetadata).find((lockDetail) =>
-				requestLockTokens.tokens.includes(lockDetail.token),
-			);
-			if (lockDetails !== undefined) {
-				return { resource, lockDetails, sidecarKey: null };
-			}
-			continue;
-		}
-
-		let sidecarLockDetails = filterScopedLockDetails(resourcePath, current, effectiveSidecar.locks).find((lockDetail) =>
-			requestLockTokens.tokens.includes(lockDetail.token),
-		);
-		if (sidecarLockDetails !== undefined) {
-			return {
-				resource,
-				lockDetails: sidecarLockDetails,
-				sidecarKey: getSidecarKey(current, sidecarConfig),
-			};
-		}
+		let state = await readLockState(bucket, current, sidecarConfig, current !== resourcePath);
+		chain.push(state);
+		let locks = scopedLocks(resourcePath, state);
+		if (!locks.length) continue;
+		// 按需读到实际锁根即可；未读到的祖先条件由守卫内的权限检查复核。
+		let tokens = groups?.size ? submittedTokens(groups, chain) : [];
+		if (tokens instanceof Response) continue;
+		let lockDetails = locks.find((lock) => direct.includes(lock.token) || tokens.includes(lock.token));
+		if (lockDetails) return { ...state, lockDetails };
 	}
 	return null;
 }

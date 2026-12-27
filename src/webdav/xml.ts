@@ -1,5 +1,3 @@
-import { getLockDetails } from '../domain/locks';
-import { getResourceHref, isCollectionObject } from '../domain/path';
 import { DAV_NAMESPACE, DEAD_PROPERTY_PREFIX, RAW_XML_DAV_PROPERTIES } from '../shared/constants';
 import { escapeXml } from '../shared/escape';
 import {
@@ -69,22 +67,24 @@ const PROPFIND_MODES = new Set(['propname', 'prop', 'allprop']);
 const LOCK_INFO_FIELDS = new Set(['lockscope', 'locktype', 'owner']);
 type DavPropertyResolver = (
 	object: R2Object | null | undefined,
-	context: { isCollection: boolean; resourceKey: string },
+	resourceKey: string,
+	namesOnly: boolean,
+	locks?: LockDetails[],
 ) => string | undefined;
-const DAV_PROPERTY_RESOLVERS = {
-	creationdate: (object) => object?.uploaded.toISOString(),
-	displayname: (_object, context) => getDisplayName(context.resourceKey),
+const DAV_PROPERTY_RESOLVERS: Record<keyof DavProperties, DavPropertyResolver> = {
+	creationdate: (object, _, namesOnly) => (namesOnly && object ? '' : object?.uploaded.toISOString()),
+	displayname: (_object, resourceKey, namesOnly) => (namesOnly && resourceKey ? '' : getDisplayName(resourceKey)),
 	getcontentlanguage: (object) => object?.httpMetadata?.contentLanguage,
-	getcontentlength: (object) => (object === null || object === undefined ? '0' : object.size.toString()),
+	getcontentlength: (object, _, namesOnly) => (namesOnly ? '' : (object?.size.toString() ?? '0')),
 	getcontenttype: (object) => object?.httpMetadata?.contentType,
 	getetag: (object) => object?.httpEtag ?? (typeof object?.etag === 'string' ? `"${object.etag}"` : undefined),
-	getlastmodified: (object) => object?.uploaded.toUTCString(),
+	getlastmodified: (object, _, namesOnly) => (namesOnly && object ? '' : object?.uploaded.toUTCString()),
 	resourcetype: (object) =>
 		object === null || object === undefined ? '<collection />' : (object.customMetadata?.resourcetype ?? ''),
-	supportedlock: () => SUPPORTED_LOCK_XML,
-	lockdiscovery: (object, context) =>
-		object === null || object === undefined ? '' : getLockDiscoveryValue(object, context.isCollection),
-} satisfies Record<keyof DavProperties, DavPropertyResolver>;
+	supportedlock: (_object, _, namesOnly) => (namesOnly ? '' : SUPPORTED_LOCK_XML),
+	lockdiscovery: (_object, _, namesOnly, locks) => (namesOnly || !locks?.length ? '' : getLockDiscovery(locks)),
+};
+const DAV_PROPERTY_NAMES = Object.keys(DAV_PROPERTY_RESOLVERS) as (keyof DavProperties)[];
 
 export function renderDavProperty(propName: string, value: string): string {
 	let content = RAW_XML_DAV_PROPERTIES.has(propName) ? value : escapeXml(value);
@@ -287,44 +287,37 @@ export function parseProppatchRequest(body: string): { operations: ProppatchOper
 	return operations.length ? { operations } : null;
 }
 
-function getLockDiscoveryValue(object: R2Object, isCollection: boolean): string {
-	let lockDetails = getLockDetails(object.customMetadata);
-	if (lockDetails.length === 0) {
-		return '';
+export function renderLiveProperties(
+	object: R2Object | null,
+	resourceKey: string,
+	namesOnly: boolean,
+	overrides?: ReadonlySet<string>,
+	locks?: LockDetails[],
+): string[] {
+	let properties: string[] = [];
+	for (let key of DAV_PROPERTY_NAMES) {
+		if (overrides?.has(key)) continue;
+		let value = DAV_PROPERTY_RESOLVERS[key](object, resourceKey, namesOnly, locks);
+		if (value !== undefined) {
+			properties.push(renderDavProperty(key, namesOnly ? '' : value));
+		}
 	}
-	return getLockDiscovery(
-		lockDetails.map((lockDetail: LockDetails) => ({
-			...lockDetail,
-			root: getResourceHref(object.key, isCollection),
-		})),
-	);
-}
-
-export function fromR2Object(
-	object: R2Object | null | undefined,
-	resourceKey: string = object?.key ?? '',
-): DavProperties {
-	let context = {
-		isCollection: object === null || object === undefined ? true : isCollectionObject(object),
-		resourceKey,
-	};
-
-	return Object.fromEntries(
-		(Object.entries(DAV_PROPERTY_RESOLVERS) as [keyof DavProperties, DavPropertyResolver][]).map(
-			([key, resolveValue]) => [key, resolveValue(object, context)],
-		),
-	) as DavProperties;
+	return properties;
 }
 
 export function getLivePropertyValue(
 	object: R2Object | null,
 	property: DeadProperty,
 	resourceKey: string = object?.key ?? '',
+	locks?: LockDetails[],
 ): string | undefined {
-	if (property.namespaceURI !== DAV_NAMESPACE) {
+	if (
+		property.namespaceURI !== DAV_NAMESPACE ||
+		!Object.prototype.hasOwnProperty.call(DAV_PROPERTY_RESOLVERS, property.localName)
+	) {
 		return undefined;
 	}
-	return fromR2Object(object, resourceKey)[property.localName as keyof DavProperties];
+	return DAV_PROPERTY_RESOLVERS[property.localName as keyof DavProperties](object, resourceKey, false, locks);
 }
 
 export function renderPropstat(status: string, properties: string[]): string {

@@ -247,7 +247,11 @@ async function updateResourceSidecar<T extends ResourceSidecar>(
 ): Promise<Response | null> {
 	for (let attempt = 0; attempt < maxAttempts; attempt++) {
 		let state = await readResourceSidecarState(bucket, sidecarKey);
-		let sidecar = state.exists && state.sidecar?.kind === kind ? (state.sidecar as T) : undefined;
+		// 文件和目录共享键。每次条件写重试都必须确认归属；无法解析的历史记录按目录处理，与读取一致。
+		if (state.exists && (state.sidecar?.kind ?? 'directory') !== kind) {
+			return new Response('Conflict', { status: 409 });
+		}
+		let sidecar = state.sidecar as T | undefined;
 		let updated = update(sidecar, sidecar !== undefined);
 		if (updated instanceof Response) {
 			return updated;
@@ -337,7 +341,9 @@ export function readLegacyFileSidecar(metadata: Record<string, string> | undefin
 	};
 }
 
-export function stripFileMetadata(customMetadata: Record<string, string> | undefined): Record<string, string> {
+export function stripLocksAndDeadProperties(
+	customMetadata: Record<string, string> | undefined,
+): Record<string, string> {
 	let metadata = stripLockMetadata(customMetadata);
 	for (const key of Object.keys(metadata)) {
 		if (key.startsWith(DEAD_PROPERTY_PREFIX)) {
@@ -347,11 +353,13 @@ export function stripFileMetadata(customMetadata: Record<string, string> | undef
 	return metadata;
 }
 
-export function mergeFileMetadata(
+// 归属已由调用方核对。存在 sidecar 时，其锁和死属性整体取代旧字段，其余业务元数据保留。
+export function mergeSidecarMetadata(
 	baseMetadata: Record<string, string> | undefined,
-	sidecar: FileSidecar,
+	sidecar: ResourceSidecar,
 ): Record<string, string> {
-	let metadata = stripFileMetadata(baseMetadata);
+	let metadata = stripLocksAndDeadProperties(baseMetadata);
+	if (sidecar.kind === 'directory') metadata.resourcetype = '<collection />';
 	if (sidecar.props !== undefined) {
 		for (const [key, property] of Object.entries(sidecar.props)) {
 			metadata[key] = JSON.stringify(property);
@@ -363,23 +371,6 @@ export function mergeFileMetadata(
 	return metadata;
 }
 
-export function coalesceDirectoryMetadata(
-	sidecar: DirectorySidecar | undefined,
-	legacy: LegacyDirectoryMarker | undefined,
-): DirectorySidecar | undefined {
-	if (sidecar !== undefined) {
-		return sidecar;
-	}
-	if (legacy === undefined) {
-		return undefined;
-	}
-	return {
-		kind: 'directory',
-		props: legacy.props,
-		locks: legacy.locks ?? [],
-	};
-}
-
 export function legacyMarkerToSidecar(legacy: LegacyDirectoryMarker): DirectorySidecar {
 	return {
 		kind: 'directory',
@@ -388,86 +379,10 @@ export function legacyMarkerToSidecar(legacy: LegacyDirectoryMarker): DirectoryS
 	};
 }
 
-function hasSameDirectoryProps(
-	left: DirectorySidecar['props'] | undefined,
-	right: DirectorySidecar['props'] | undefined,
-): boolean {
-	let leftProps = left ?? {};
-	let rightProps = right ?? {};
-	let leftKeys = Object.keys(leftProps);
-	if (leftKeys.length !== Object.keys(rightProps).length) {
-		return false;
-	}
-
-	return leftKeys.every((key) => {
-		let rightProperty = rightProps[key];
-		if (rightProperty === undefined) {
-			return false;
-		}
-		let leftProperty = leftProps[key];
-		return (
-			leftProperty.namespaceURI === rightProperty.namespaceURI &&
-			leftProperty.localName === rightProperty.localName &&
-			leftProperty.prefix === rightProperty.prefix &&
-			leftProperty.valueXml === rightProperty.valueXml
-		);
-	});
-}
-
-function hasSameDirectoryLocks(left: LockDetails[] | undefined, right: LockDetails[] | undefined): boolean {
-	let leftLocks = left ?? [];
-	let rightLocks = right ?? [];
-	if (leftLocks.length !== rightLocks.length) {
-		return false;
-	}
-
-	return leftLocks.every((leftLock, index) => {
-		let rightLock = rightLocks[index];
-		return (
-			leftLock.token === rightLock.token &&
-			leftLock.owner === rightLock.owner &&
-			leftLock.scope === rightLock.scope &&
-			leftLock.depth === rightLock.depth &&
-			leftLock.timeout === rightLock.timeout &&
-			leftLock.expiresAt === rightLock.expiresAt &&
-			leftLock.root === rightLock.root
-		);
-	});
-}
-
-function hasSameDirectoryState(left: DirectorySidecar, right: DirectorySidecar): boolean {
-	return hasSameDirectoryProps(left.props, right.props) && hasSameDirectoryLocks(left.locks, right.locks);
-}
-
-export function getLegacyDirectoryMigrationPlan(
-	existingSidecar: DirectorySidecar | undefined,
-	legacy: LegacyDirectoryMarker,
-):
-	| { action: 'write-sidecar'; sidecar: DirectorySidecar }
-	| { action: 'delete-legacy-marker' }
-	| { action: 'conflict' } {
-	let migrated = legacyMarkerToSidecar(legacy);
-	return existingSidecar === undefined
-		? { action: 'write-sidecar', sidecar: migrated }
-		: hasSameDirectoryState(existingSidecar, migrated)
-			? { action: 'delete-legacy-marker' }
-			: { action: 'conflict' };
-}
-
-export function stripDirectoryLocks(sidecar: DirectorySidecar): DirectorySidecar {
-	if (sidecar.locks === undefined || sidecar.locks.length === 0) {
-		return sidecar;
-	}
-	return sidecar.props === undefined ? { kind: 'directory' } : { kind: 'directory', props: sidecar.props };
-}
-
 export function stripSidecarLocks(sidecar: ResourceSidecar): ResourceSidecar {
 	if (sidecar.locks === undefined || sidecar.locks.length === 0) {
 		return sidecar;
 	}
-	let stripped: ResourceSidecar = { kind: sidecar.kind };
-	if (sidecar.props !== undefined) {
-		stripped.props = sidecar.props;
-	}
+	let { locks, ...stripped } = sidecar;
 	return stripped;
 }

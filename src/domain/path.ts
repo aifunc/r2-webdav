@@ -1,4 +1,5 @@
 import { DEFAULT_SIDECAR_CONFIG, getSidecarPrefix } from '../shared/sidecar';
+import { isReservedWebdavPath } from '../shared/sidecar-format.js';
 import type { SidecarConfig } from '../shared/types';
 
 export function trimTrailingSlash(path: string): string {
@@ -84,8 +85,7 @@ export function isReservedWebdavNamespace(
 	resourcePath: string,
 	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
 ): boolean {
-	let sidecarPrefix = getSidecarPrefix(sidecarConfig);
-	return resourcePath === sidecarPrefix || resourcePath.startsWith(`${sidecarPrefix}/`);
+	return isReservedWebdavPath(resourcePath, getSidecarPrefix(sidecarConfig));
 }
 
 export function isCollectionResourceType(resourceType: string | undefined): boolean {
@@ -97,6 +97,8 @@ export function isCollectionObject(object: { customMetadata?: Record<string, str
 }
 
 export function parseDestinationPath(destinationHeader: string, requestUrl: string): string | null {
+	// URL.hash 无法区分空片段和没有片段；先检查原始头，保留文件名中的 %23。
+	if (destinationHeader.includes('#')) return null;
 	try {
 		let destinationUrl = new URL(destinationHeader, requestUrl);
 		if (destinationUrl.origin !== new URL(requestUrl).origin) {

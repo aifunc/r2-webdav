@@ -27,6 +27,13 @@ function invalidate(cache: RequestReadCache, key: string): void {
 	cache.sidecars.delete(key);
 }
 
+// 破坏性清理前复核版本时，不能命中本次请求较早的 HEAD。
+export function readFreshHead(bucket: R2Bucket, key: string): Promise<R2Object | null> {
+	let cache = requestReadCaches.get(bucket);
+	if (cache) invalidate(cache, key);
+	return bucket.head(key);
+}
+
 export function createRequestReadCacheBucket(bucket: R2Bucket): R2Bucket {
 	let cache: RequestReadCache = { heads: new Map(), sidecars: new Map() };
 	let proxy = new Proxy(bucket, {

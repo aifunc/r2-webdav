@@ -6,7 +6,12 @@ import {
 	SIDECAR_INLINE_METADATA_KEY,
 	serializeResourceSidecar,
 } from '../src/domain/directories.js';
-import { listCollectionChildren, resolveResource, transferDirectoryResources } from '../src/domain/storage.js';
+import {
+	deleteDirectorySidecars,
+	readResourceListing,
+	resolveResource,
+	transferDirectoryResources,
+} from '../src/domain/storage.js';
 import { DIRECTORY_TRANSFER_CONCURRENCY } from '../src/shared/constants.js';
 
 function createCollectionObject(key) {
@@ -216,6 +221,7 @@ test('transferDirectoryResources waits for in-flight writes before rolling back 
 		objects.set(key, createPlainObject(key));
 	}
 	const putCalls = [];
+	const cancelled = [];
 	const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 	const bucket = createTransferBucket(objects, {
 		async get(key) {
@@ -227,7 +233,7 @@ test('transferDirectoryResources waits for in-flight writes before rolling back 
 				return null;
 			}
 			await sleep(20);
-			return { ...objects.get(key), body: new Uint8Array([1]) };
+			return { ...objects.get(key), body: new ReadableStream({ cancel: () => cancelled.push(key) }) };
 		},
 		async put(key) {
 			putCalls.push(key);
@@ -244,6 +250,7 @@ test('transferDirectoryResources waits for in-flight writes before rolling back 
 	assert.deepEqual(putCalls, ['archive/f0.txt']);
 	assert.deepEqual(bucket.operations.delete, ['archive/f0.txt']);
 	assert.equal(objects.has('archive/f0.txt'), false);
+	assert.deepEqual(cancelled.sort(), ['docs/f2.txt', 'docs/f3.txt']);
 	assert.equal(bucket.operations.get.includes('docs/f4.txt'), false);
 });
 
@@ -283,6 +290,114 @@ test('transferDirectoryResources waits for in-flight writes before rollback when
 	}
 });
 
+function createLargeDirectory(count, overrides) {
+	const objects = new Map([createInlineDirectorySidecar('docs'), createInlineDirectorySidecar('docs-old')]);
+	for (let i = 1; i < count; i++) objects.set(...createInlineDirectorySidecar(`docs/d${i}`));
+	const bucket = createTransferBucket(objects, overrides);
+	const list = bucket.list;
+	bucket.list = async (options) => {
+		const { objects } = await list(options);
+		const start = Number(options.cursor ?? 0);
+		const end = start + 1000;
+		return {
+			objects: objects.slice(start, end),
+			truncated: end < objects.length,
+			cursor: end < objects.length ? String(end) : undefined,
+		};
+	};
+	const remove = bucket.delete;
+	const batches = [];
+	bucket.delete = async (keys) => {
+		assert.ok(keys.length > 0 && keys.length <= 1000, `invalid batch size: ${keys.length}`);
+		batches.push(keys.length);
+		if (overrides?.failBatch === batches.length) throw new Error('batch failed');
+		await remove(keys);
+	};
+	return { bucket, batches, objects };
+}
+
+for (const [count, expected] of [
+	[999, [999]],
+	[1000, [1000]],
+	[1001, [1000, 1]],
+	[2001, [1000, 1000, 1]],
+]) {
+	test(`deleteDirectorySidecars deletes ${count} keys in bounded batches without touching siblings`, async () => {
+		const { bucket, batches, objects } = createLargeDirectory(count);
+		await deleteDirectorySidecars(bucket, 'docs');
+		assert.deepEqual(batches, expected);
+		assert.deepEqual([...objects.keys()], [getDirectorySidecarKey('docs-old')]);
+	});
+}
+
+test('MOVE leaves all targets intact and stops source cleanup if the second delete fails', async () => {
+	const { bucket, batches, objects } = createLargeDirectory(2001, { failBatch: 2 });
+	await assert.rejects(
+		transferDirectoryResources(bucket, 'docs', 'archive', () => ({}), undefined, { deleteSource: true }),
+		/batch failed/,
+	);
+	assert.deepEqual(batches, [1000, 1000]);
+	assert.ok(objects.has(getDirectorySidecarKey('docs')));
+	assert.ok(objects.has(getDirectorySidecarKey('docs-old')));
+	assert.equal([...objects.keys()].filter((key) => key.startsWith('.__sidecar__/archive/')).length, 2000);
+	assert.ok(objects.has(getDirectorySidecarKey('archive')));
+});
+
+test('MOVE rolls back more than 1000 completed writes without deleting sources on write failure', async () => {
+	let writes = 0;
+	const { bucket, batches, objects } = createLargeDirectory(1002, {
+		async put(key, _value, _options, store) {
+			if (++writes === 1002) throw new Error('last write failed');
+			store.set(key, createPlainObject(key));
+		},
+	});
+	const sources = [...objects.keys()];
+	await assert.rejects(
+		transferDirectoryResources(bucket, 'docs', 'archive', () => ({}), undefined, { deleteSource: true }),
+		/last write failed/,
+	);
+	assert.deepEqual(batches, [1000, 1]);
+	assert.deepEqual([...objects.keys()], sources);
+});
+
+test('transfer reports both write and rollback failures and preserves the source', async (t) => {
+	let writes = 0;
+	const { bucket, objects } = createLargeDirectory(2, {
+		failBatch: 1,
+		async put(key, _value, _options, store) {
+			if (++writes === 2) throw new Error('write failed');
+			store.set(key, createPlainObject(key));
+		},
+	});
+	const log = t.mock.method(console, 'error', () => {});
+	await assert.rejects(
+		transferDirectoryResources(bucket, 'docs', 'archive', () => ({}), undefined, { deleteSource: true }),
+		(error) => {
+			assert.ok(error instanceof AggregateError);
+			assert.deepEqual(
+				error.errors.map((entry) => entry.message),
+				['write failed', 'batch failed'],
+			);
+			return true;
+		},
+	);
+	assert.equal(log.mock.callCount(), 1);
+	assert.ok(objects.has(getDirectorySidecarKey('docs')));
+	assert.ok(objects.has(getDirectorySidecarKey('docs/d1')));
+});
+
+test('directory listing fails closed if a truncated R2 page repeats its cursor', async () => {
+	let calls = 0;
+	const bucket = {
+		async list() {
+			assert.ok(++calls <= 2, 'repeated a stalled page');
+			return { objects: [], truncated: true, cursor: 'stalled' };
+		},
+	};
+	await assert.rejects(readResourceListing(bucket, ''), /cursor/i);
+	assert.equal(calls, 2);
+});
+
 test('resolveResource retries transient R2 list errors for implicit collections', async () => {
 	let listCalls = 0;
 	let loggedErrors = [];
@@ -320,24 +435,23 @@ test('resolveResource retries transient R2 list errors for implicit collections'
 	}
 });
 
-test('listCollectionChildren rethrows non-retryable R2 list errors', async () => {
+test('readResourceListing rethrows non-retryable R2 list errors', async () => {
 	let errors = [];
 	let originalConsoleError = console.error;
 	console.error = (...args) => errors.push(args);
 
 	try {
-		await assert.rejects(async () => {
-			for await (let _entry of listCollectionChildren(
+		await assert.rejects(
+			readResourceListing(
 				{
 					async list() {
 						throw new Error('list: Access denied');
 					},
 				},
-				'docs',
-			)) {
-				assert.fail('iterator should not yield entries');
-			}
-		}, /Access denied/);
+				'',
+			),
+			/Access denied/,
+		);
 
 		assert.equal(errors.length, 1);
 	} finally {

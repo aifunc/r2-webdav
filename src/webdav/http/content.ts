@@ -1,5 +1,5 @@
 import { getCollectionPrefix, getResourceHref, hasTrailingSlashPath, makeResourcePath } from '../../domain/path';
-import { listCollectionChildren, resolveResource } from '../../domain/storage';
+import { readResourceListing, resolveResource } from '../../domain/storage';
 import { DEFAULT_SIDECAR_CONFIG } from '../../shared/sidecar';
 import type { SidecarConfig } from '../../shared/types';
 import { escapeXml } from '../xml';
@@ -251,17 +251,13 @@ async function readDirectory(
 		if (none === '*') return new Response(null, { status: 304 });
 		return new Response(null, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
 	}
-	if (resourcePath !== '') {
-		let resolved = await resolveResource(bucket, resourcePath, sidecarConfig);
-		if (resolved === null || !resolved.isCollection) {
-			return createTextResponse('notFound');
-		}
-	}
+	let listing = await readResourceListing(bucket, resourcePath, sidecarConfig, { projection: 'links' });
+	if (!listing?.isCollection) return createTextResponse('notFound');
 
 	let prefix = resourcePath === '' ? resourcePath : getCollectionPrefix(resourcePath);
 	let links = resourcePath === '' ? [] : [renderDirectoryListingLink('../', '..')];
 
-	for await (let entry of listCollectionChildren(bucket, resourcePath, sidecarConfig)) {
+	for (let entry of listing.entries) {
 		let href = getResourceHref(entry.key, entry.isCollection);
 		let label = entry.key.slice(prefix.length);
 		links.push(renderDirectoryListingLink(href, label));

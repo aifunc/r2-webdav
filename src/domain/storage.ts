@@ -1,20 +1,27 @@
-import { DEAD_PROPERTY_PREFIX, DIRECTORY_TRANSFER_CONCURRENCY } from '../shared/constants';
+import { DIRECTORY_TRANSFER_CONCURRENCY } from '../shared/constants';
+import {
+	convertDirectoryMarker,
+	matchesDirectoryMetadata,
+	readMatchingDirectory,
+	readStoredDirectory,
+} from '../shared/directory-migration.js';
+import { discardUnreadBody, isCanonicalResourcePath, sidecarResourcePath } from '../shared/sidecar-format.js';
 import { DEFAULT_SIDECAR_CONFIG, getSidecarPrefix } from '../shared/sidecar';
 import {
 	getDirectorySidecarKey,
 	isDirectorySidecarKey,
-	legacyMarkerToSidecar,
-	mergeFileMetadata,
+	mergeSidecarMetadata,
 	parseInlineResourceSidecar,
 	parseResourceSidecar,
 	putResourceSidecar,
 	readDirectorySidecarState,
 	readFileSidecarState,
 	readResourceSidecarState,
-	readLegacyDirectoryMarker,
-	stripFileMetadata,
+	type ResourceSidecarState,
+	serializeResourceSidecar,
+	stripLocksAndDeadProperties,
 } from './directories';
-import { stripLockMetadata, withLockMetadata } from './locks';
+import { LockMutationGuardLostError } from './locks';
 import {
 	getCollectionPrefix,
 	isCollectionObject,
@@ -24,16 +31,37 @@ import {
 	getParentPath,
 	trimTrailingSlash,
 } from './path';
-import type { DirectorySidecar, ResourceSidecar, SidecarConfig } from '../shared/types';
+import { readFreshHead } from './request-cache';
+import type { DirectorySidecar, LockDetails, ResourceSidecar, SidecarConfig } from '../shared/types';
 
-const DIRECTORY_SIDECAR_SUFFIX = '.json';
 const LIST_RETRYABLE_ERROR_FRAGMENT = 'Unspecified error (0)';
 const MAX_BUCKET_LIST_ATTEMPTS = 2;
+export const R2_DELETE_BATCH_SIZE = 1000;
+export const PENDING_MOVE_SUFFIX = '/.move-pending';
+export const FILE_REMOVED_SUFFIX = '/.file-removed';
+const SIDECAR_READ_BATCH_SIZE = 4;
 
 export type ListedResource = {
 	key: string;
 	object: R2Object | null;
 	isCollection: boolean;
+};
+
+export class CollectionLimitExceededError extends Error {}
+export class DirectoryTransferConflictError extends Error {}
+
+function checkEntryLimit(entries: Map<string, ListedResource>, maxEntries: number): void {
+	// 合并只会新增或替换资源，不会移除已有路径；超过上限即为最终结果。
+	if (entries.size > maxEntries) {
+		throw new CollectionLimitExceededError();
+	}
+}
+
+type ListedSidecar = {
+	resourcePath: string;
+	sidecarKey: string;
+	sidecar: ResourceSidecar | undefined;
+	uploaded: Date;
 };
 
 function getErrorMessage(error: unknown): string {
@@ -68,22 +96,59 @@ async function listBucket(
 	}
 }
 
+async function* listPages(bucket: R2Bucket, options: R2ListOptions, context: string) {
+	for (;;) {
+		let page = await listBucket(bucket, options, context);
+		if (page.truncated && (!page.cursor || page.cursor === options.cursor)) {
+			throw new Error(`R2 list cursor did not advance: ${context}`);
+		}
+		yield page;
+		if (!page.truncated) return;
+		options = { ...options, cursor: page.cursor };
+	}
+}
+
 function getDirectorySidecarRoot(sidecarConfig: SidecarConfig): string {
 	return `${getSidecarPrefix(sidecarConfig)}/`;
 }
 
-function addListedResource(entries: Map<string, ListedResource>, entry: ListedResource): void {
-	let existing = entries.get(entry.key);
-	if (existing?.object) {
-		return;
+export type DeleteScan = { hasDescendants: boolean; revealedCollection: boolean };
+
+// 删除文件后，同一 URI 可能露出一个目录。先标记，再删文件；丢响应重试时要求显式的目录 URI。
+export async function protectFileRemoval(
+	bucket: R2Bucket,
+	path: string,
+	config: SidecarConfig,
+	scan: DeleteScan,
+	state: ResourceSidecarState,
+): Promise<void> {
+	let hasDirectory = scan.hasDescendants || (state.exists && state.sidecar?.kind !== 'file');
+	if (hasDirectory && !scan.revealedCollection) {
+		await bucket.put(getDirectorySidecarRoot(config) + path + FILE_REMOVED_SUFFIX, '');
 	}
-	if (entry.object !== null) {
-		entries.set(entry.key, entry);
-		return;
+}
+
+export function pendingMoveKey(path: string, config: SidecarConfig): string {
+	return getDirectorySidecarRoot(config) + path + PENDING_MOVE_SUFFIX;
+}
+
+function* listedAncestors(key: string, collectionPrefix: string) {
+	for (let slash = key.indexOf('/', collectionPrefix.length); slash !== -1; slash = key.indexOf('/', slash + 1)) {
+		yield key.slice(0, slash);
 	}
-	if (!existing) {
-		entries.set(entry.key, entry);
+}
+
+function hasFileAncestor(entries: Map<string, ListedResource>, key: string, collectionPrefix: string): boolean {
+	for (let parent of listedAncestors(key, collectionPrefix)) {
+		if (entries.get(parent)?.isCollection === false) return true;
 	}
+	return false;
+}
+
+function addImplicitDirectory(entries: Map<string, ListedResource>, key: string, maxEntries: number): void {
+	if (entries.has(key)) return;
+	entries.set(key, { key, object: null, isCollection: true });
+	checkEntryLimit(entries, maxEntries);
 }
 
 function mergeListedSidecarEntry(
@@ -94,44 +159,24 @@ function mergeListedSidecarEntry(
 	if (!sidecarResult.exists) {
 		return;
 	}
-	let sidecar = sidecarResult.sidecar;
+	let sidecar = sidecarResult.sidecar ?? { kind: 'directory' as const };
 	let existing = entries.get(resourcePath);
-	if (sidecar?.kind === 'file') {
-		if (existing === undefined || existing.object === null || existing.isCollection) {
-			return;
-		}
-		let customMetadata = mergeFileMetadata(existing.object.customMetadata, sidecar);
+	if (existing?.object) {
+		if (existing.isCollection !== (sidecar.kind === 'directory')) return;
+		let customMetadata = mergeSidecarMetadata(existing.object.customMetadata, sidecar);
 		entries.set(resourcePath, {
 			...existing,
 			object: { ...existing.object, customMetadata } as R2Object,
 		});
 		return;
 	}
-	if (existing?.object && existing.isCollection) {
-		let directory = sidecar ?? { kind: 'directory' as const };
-		let customMetadata = mergeDirectoryMetadata(existing.object.customMetadata, directory);
-		let object = customMetadata ? ({ ...existing.object, customMetadata } as R2Object) : existing.object;
-		entries.set(resourcePath, { key: resourcePath, object, isCollection: true });
-		return;
-	}
-	if (existing !== undefined && existing.object !== null && !existing.isCollection) {
-		return;
-	}
-
-	let directory = sidecar ?? { kind: 'directory' as const };
-	let customMetadata = mergeDirectoryMetadata(undefined, directory);
-	let object = customMetadata
-		? createVirtualDirectoryObject(resourcePath, customMetadata, sidecarResult.uploaded)
-		: null;
-	addListedResource(entries, { key: resourcePath, object, isCollection: true });
-}
-
-function parseDirectorySidecarPath(key: string, sidecarConfig: SidecarConfig): string | null {
-	let directorySidecarRoot = getDirectorySidecarRoot(sidecarConfig);
-	if (!isDirectorySidecarKey(key, sidecarConfig) || !key.startsWith(directorySidecarRoot)) {
-		return null;
-	}
-	return key.slice(directorySidecarRoot.length, -DIRECTORY_SIDECAR_SUFFIX.length);
+	if (sidecar.kind === 'file') return;
+	let object = createVirtualDirectoryObject(
+		resourcePath,
+		mergeSidecarMetadata(undefined, sidecar),
+		sidecarResult.uploaded,
+	);
+	entries.set(resourcePath, { key: resourcePath, object, isCollection: true });
 }
 
 function isDirectChildPath(parentPath: string, childPath: string): boolean {
@@ -145,48 +190,59 @@ function isDirectChildPath(parentPath: string, childPath: string): boolean {
 	return remainder !== '' && !remainder.includes('/');
 }
 
-async function* listDirectorySidecarChildren(
+async function* listDescendantSidecars(
 	bucket: R2Bucket,
 	resourcePath: string,
 	sidecarConfig: SidecarConfig,
-): AsyncGenerator<{
-	resourcePath: string;
-	sidecarKey: string;
-	object: R2Object;
-	sidecar: ResourceSidecar | undefined;
-}> {
-	let directorySidecarRoot = getDirectorySidecarRoot(sidecarConfig);
-	let prefix = resourcePath === '' ? directorySidecarRoot : `${directorySidecarRoot}${resourcePath}/`;
-	let cursor: string | undefined = undefined;
-	do {
-		let r2Objects = await listBucket(
-			bucket,
-			{
-				prefix,
-				delimiter: '/',
-				cursor,
-				include: ['customMetadata'],
-			},
-			'listDirectorySidecarChildren',
-		);
-
-		for (let object of r2Objects.objects) {
-			let sidecarPath = parseDirectorySidecarPath(object.key, sidecarConfig);
-			if (sidecarPath === null || !isDirectChildPath(resourcePath, sidecarPath)) {
+	{
+		recursive = true,
+		forTransfer = false,
+		listing,
+		finishPage,
+	}: {
+		recursive?: boolean;
+		forTransfer?: boolean;
+		listing?: ListingState;
+		finishPage?: (prefixes: string[]) => Promise<boolean>;
+	} = {},
+): AsyncGenerator<ListedSidecar> {
+	let reserved = getSidecarPrefix(sidecarConfig);
+	let prefix = getDirectorySidecarRoot(sidecarConfig) + getCollectionPrefix(resourcePath);
+	let options: R2ListOptions = { prefix, delimiter: recursive ? undefined : '/', include: ['customMetadata'] };
+	for await (let page of listPages(bucket, options, 'listDescendantSidecars')) {
+		for (let object of page.objects) {
+			if (forTransfer && sidecarResourcePath(object.key, reserved, PENDING_MOVE_SUFFIX) !== null) {
+				throw new DirectoryTransferConflictError('Source contains an unfinished MOVE');
+			}
+			let sidecarPath = sidecarResourcePath(object.key, reserved);
+			// 根自身的 .json 也在枚举前缀内，但不是子项，不参与条数限制或传输。
+			if (sidecarPath === '' && resourcePath === '' && listing && listing.projection !== 'links') {
+				listing.root = await resolveVirtualCollection(bucket, '', sidecarConfig, object);
+				continue;
+			}
+			if (sidecarPath === null || sidecarPath === resourcePath || !isSameOrDescendantPath(resourcePath, sidecarPath)) {
+				continue;
+			}
+			if (listing) {
+				if (!isCanonicalResourcePath(sidecarPath)) continue;
+				// 即使孤立的文件 sidecar 不渲染成成员，它也属于隐式目录的存在性证据。
+				listing.hasSidecar = true;
+				// 已有路径的链接不依赖属性；实体对象的版本、时间和长度都来自 R2 自身。
+				if (listing.projection === 'links' && listing.entries.has(sidecarPath)) continue;
+				if (listing.projection === 'object' && listing.entries.get(sidecarPath)?.object) continue;
+			}
+			if (!recursive && !isDirectChildPath(resourcePath, sidecarPath)) {
 				continue;
 			}
 			yield {
 				resourcePath: sidecarPath,
 				sidecarKey: object.key,
-				object,
+				uploaded: object.uploaded,
 				sidecar: parseInlineResourceSidecar(object),
 			};
 		}
-
-		if (r2Objects.truncated) {
-			cursor = r2Objects.cursor;
-		}
-	} while (cursor !== undefined);
+		if (finishPage && !(await finishPage(page.delimitedPrefixes ?? []))) return;
+	}
 }
 
 async function hasNonInternalDescendants(
@@ -195,10 +251,26 @@ async function hasNonInternalDescendants(
 	sidecarConfig: SidecarConfig,
 ): Promise<boolean> {
 	let prefix = getCollectionPrefix(resourcePath);
-	for await (let object of listAll(bucket, prefix, true, [])) {
-		if (!isReservedWebdavNamespace(object.key, sidecarConfig)) {
-			return true;
+	let reserved = getSidecarPrefix(sidecarConfig);
+	// 仅沿保留前缀的祖先逐层复核。分隔符把整棵内部树折成一项，避免扫描所有 sidecar。
+	if (prefix && reserved.startsWith(prefix)) {
+		while (prefix) {
+			let nested = '';
+			// 最多排除保留键本身和同名子前缀，第三项必然可见。R2 仍可能提前分页。
+			for await (let page of listPages(bucket, { prefix, delimiter: '/', limit: 3 }, 'hasNonInternalDescendants')) {
+				if (page.objects.some((object) => !isReservedWebdavNamespace(object.key, sidecarConfig))) return true;
+				for (let child of page.delimitedPrefixes ?? []) {
+					if (child === `${reserved}/`) continue;
+					if (!reserved.startsWith(child)) return true;
+					nested = child;
+				}
+			}
+			prefix = nested;
 		}
+		return false;
+	}
+	for await (let page of listPages(bucket, { prefix, limit: 1 }, 'hasNonInternalDescendants')) {
+		if (page.objects.some((object) => !isReservedWebdavNamespace(object.key, sidecarConfig))) return true;
 	}
 	return false;
 }
@@ -208,8 +280,7 @@ async function hasSidecarDescendants(
 	resourcePath: string,
 	sidecarConfig: SidecarConfig,
 ): Promise<boolean> {
-	let directorySidecarRoot = getDirectorySidecarRoot(sidecarConfig);
-	let prefix = resourcePath === '' ? directorySidecarRoot : `${directorySidecarRoot}${resourcePath}/`;
+	let prefix = getDirectorySidecarRoot(sidecarConfig) + getCollectionPrefix(resourcePath);
 	for await (let object of listAll(bucket, prefix, true, [])) {
 		if (isDirectorySidecarKey(object.key, sidecarConfig)) {
 			return true;
@@ -218,92 +289,42 @@ async function hasSidecarDescendants(
 	return false;
 }
 
+export async function probeFileRemoval(
+	bucket: R2Bucket,
+	path: string,
+	config: SidecarConfig,
+	moveSource?: MoveSourceListing,
+): Promise<DeleteScan> {
+	let key = getDirectorySidecarRoot(config) + path;
+	let hasDescendants = await hasNonInternalDescendants(bucket, path, config);
+	// 普通文件的空页同时排除了目录和两个恢复标记。已有后代时不遍历整棵树。
+	if (!hasDescendants) {
+		let revealedCollection = false;
+		for await (let page of listPages(bucket, { prefix: `${key}/`, limit: 4 }, 'probeFileRemoval')) {
+			for (let object of page.objects) {
+				if (object.key === key + FILE_REMOVED_SUFFIX) revealedCollection = true;
+				if (moveSource && object.key === key + PENDING_MOVE_SUFFIX) moveSource.pendingMove = true;
+				if (isDirectorySidecarKey(object.key, config)) hasDescendants = true;
+			}
+			if (!page.truncated) return { hasDescendants, revealedCollection };
+			if (hasDescendants) break;
+		}
+	}
+	// 找到同名目录不等于排除了后续页上的标记，改用精确键复核。
+	let [removed, pending] = await Promise.all([
+		bucket.head(key + FILE_REMOVED_SUFFIX),
+		moveSource ? bucket.head(key + PENDING_MOVE_SUFFIX) : null,
+	]);
+	if (moveSource && pending) moveSource.pendingMove = true;
+	return { hasDescendants, revealedCollection: removed !== null };
+}
+
 async function readDirectorySidecar(
 	bucket: R2Bucket,
 	resourcePath: string,
 	sidecarConfig: SidecarConfig,
 ): Promise<{ exists: boolean; sidecar: DirectorySidecar | undefined; uploaded: Date | undefined }> {
 	return readDirectorySidecarState(bucket, getDirectorySidecarKey(resourcePath, sidecarConfig));
-}
-
-async function* listDirectorySidecarEntries(
-	bucket: R2Bucket,
-	resourcePath: string,
-	sidecarConfig: SidecarConfig,
-): AsyncGenerator<{
-	resourcePath: string;
-	sidecarKey: string;
-	object: R2Object;
-	sidecar: ResourceSidecar | undefined;
-}> {
-	let directorySidecarRoot = getDirectorySidecarRoot(sidecarConfig);
-	let prefix = resourcePath === '' ? directorySidecarRoot : `${directorySidecarRoot}${resourcePath}`;
-	for await (let object of listAll(bucket, prefix, true, ['customMetadata'])) {
-		let sidecarPath = parseDirectorySidecarPath(object.key, sidecarConfig);
-		if (sidecarPath === null || !isSameOrDescendantPath(resourcePath, sidecarPath)) {
-			continue;
-		}
-		yield {
-			resourcePath: sidecarPath,
-			sidecarKey: object.key,
-			object,
-			sidecar: parseInlineResourceSidecar(object),
-		};
-	}
-}
-
-function getTransferTargetDirectoryPath(sourcePath: string, destination: string, entryPath: string): string {
-	if (entryPath === sourcePath) {
-		return destination;
-	}
-	if (sourcePath === '') {
-		return joinResourcePath(destination, entryPath);
-	}
-	return joinResourcePath(destination, entryPath.slice(sourcePath.length + 1));
-}
-
-async function writeDirectorySidecar(
-	bucket: R2Bucket,
-	resourcePath: string,
-	sidecar: ResourceSidecar,
-	sidecarConfig: SidecarConfig,
-): Promise<void> {
-	await putResourceSidecar(bucket, getDirectorySidecarKey(resourcePath, sidecarConfig), sidecar);
-}
-
-function stripDeadProperties(metadata: Record<string, string>): Record<string, string> {
-	for (const key of Object.keys(metadata)) {
-		if (key.startsWith(DEAD_PROPERTY_PREFIX)) {
-			delete metadata[key];
-		}
-	}
-	return metadata;
-}
-
-function mergeDirectoryMetadata(
-	baseMetadata: Record<string, string> | undefined,
-	directory: DirectorySidecar | undefined,
-): Record<string, string> | undefined {
-	if (directory === undefined) {
-		return baseMetadata;
-	}
-
-	let metadata = baseMetadata ? { ...baseMetadata } : {};
-	metadata.resourcetype = '<collection />';
-	metadata = stripDeadProperties(metadata);
-	metadata = stripLockMetadata(metadata);
-
-	if (directory.props !== undefined) {
-		for (const [key, property] of Object.entries(directory.props)) {
-			metadata[key] = JSON.stringify(property);
-		}
-	}
-
-	if (directory.locks !== undefined) {
-		metadata = withLockMetadata(metadata, directory.locks);
-	}
-
-	return metadata;
 }
 
 function createVirtualDirectoryObject(
@@ -320,21 +341,20 @@ function createVirtualDirectoryObject(
 	} as R2Object;
 }
 
-async function resolveVirtualCollection(
+export async function resolveVirtualCollection(
 	bucket: R2Bucket,
 	resourcePath: string,
 	sidecarConfig: SidecarConfig,
+	listed?: R2Object,
 ): Promise<R2Object | null> {
-	let sidecarResult = await readDirectorySidecar(bucket, resourcePath, sidecarConfig);
-	if (sidecarResult.exists) {
-		let directoryMetadata = mergeDirectoryMetadata(undefined, sidecarResult.sidecar ?? { kind: 'directory' });
-		if (directoryMetadata !== undefined) {
-			return createVirtualDirectoryObject(resourcePath, directoryMetadata, sidecarResult.uploaded);
-		}
-		return createVirtualDirectoryObject(resourcePath, { resourcetype: '<collection />' }, sidecarResult.uploaded);
-	}
-
-	return null;
+	let sidecar = listed && parseInlineResourceSidecar(listed);
+	if (sidecar?.kind === 'file') return null;
+	let state = sidecar
+		? { exists: true, sidecar, uploaded: sidecar.uploaded ?? listed?.uploaded }
+		: await readDirectorySidecar(bucket, resourcePath, sidecarConfig);
+	if (!state.exists) return null;
+	let metadata = mergeSidecarMetadata(undefined, state.sidecar ?? { kind: 'directory' });
+	return createVirtualDirectoryObject(resourcePath, metadata, state.uploaded);
 }
 
 export async function* listAll(
@@ -343,218 +363,207 @@ export async function* listAll(
 	isRecursive: boolean = false,
 	include: R2ListOptions['include'] = ['httpMetadata', 'customMetadata'],
 ) {
-	let cursor: string | undefined = undefined;
-	do {
-		let r2Objects = await listBucket(
-			bucket,
-			{
-				prefix,
-				delimiter: isRecursive ? undefined : '/',
-				cursor,
-				include,
-			},
-			'listAll',
-		);
-
-		for (let object of r2Objects.objects) {
+	for await (let page of listPages(bucket, { prefix, delimiter: isRecursive ? undefined : '/', include }, 'listAll')) {
+		for (let object of page.objects) {
 			yield object;
 		}
-
-		if (r2Objects.truncated) {
-			cursor = r2Objects.cursor;
-		}
-	} while (cursor !== undefined);
+	}
 }
 
-export async function* listCollectionChildren(
+type ListingState = {
+	entries: Map<string, ListedResource>;
+	root: R2Object | null;
+	projection: 'links' | 'object' | 'full';
+	hasSidecar?: boolean;
+};
+
+export async function readResourceListing(
 	bucket: R2Bucket,
 	resourcePath: string,
 	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
-): AsyncGenerator<ListedResource> {
-	let entries = new Map<string, ListedResource>();
+	{
+		recursive = false,
+		projection = 'full',
+		maxEntries = Infinity,
+	}: {
+		recursive?: boolean;
+		projection?: ListingState['projection'];
+		maxEntries?: number;
+	} = {},
+): Promise<{ object: R2Object | null; isCollection: boolean; entries: Iterable<ListedResource> } | null> {
+	let stored = await resolveResource(bucket, resourcePath, sidecarConfig, { hasDescendants: false });
+	if (stored && !stored.isCollection) return { ...stored, entries: [] };
+	let listing: ListingState = { entries: new Map(), root: stored?.object ?? null, projection };
+	let collect = recursive ? collectDescendants : collectChildren;
+	await collect(bucket, resourcePath, sidecarConfig, listing, maxEntries);
+	await collectSidecars(bucket, resourcePath, sidecarConfig, listing, maxEntries, recursive);
+	if (!stored && !listing.entries.size && !listing.hasSidecar) return null;
+	let entries = listing.entries.values();
+	return {
+		object: listing.root,
+		isCollection: true,
+		entries: recursive ? [...entries].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)) : entries,
+	};
+}
+
+async function collectChildren(
+	bucket: R2Bucket,
+	resourcePath: string,
+	sidecarConfig: SidecarConfig,
+	listing: ListingState,
+	maxEntries: number,
+): Promise<void> {
+	let { entries, projection } = listing;
 	let prefix = getCollectionPrefix(resourcePath);
-	let cursor: string | undefined = undefined;
-	do {
-		let r2Objects = await listBucket(
-			bucket,
-			{
-				prefix,
-				delimiter: '/',
-				cursor,
-				include: ['httpMetadata', 'customMetadata'],
-			},
-			'listCollectionChildren',
-		);
-
-		for (let object of r2Objects.objects) {
-			if (isReservedWebdavNamespace(object.key, sidecarConfig)) {
-				continue;
-			}
-			addListedResource(entries, { key: object.key, object, isCollection: isCollectionObject(object) });
+	let reserved = getSidecarPrefix(sidecarConfig);
+	let options: R2ListOptions = {
+		prefix,
+		delimiter: '/',
+		include: projection === 'links' ? ['customMetadata'] : ['httpMetadata', 'customMetadata'],
+	};
+	for await (let page of listPages(bucket, options, 'listCollectionChildren')) {
+		for (let object of page.objects) {
+			if (isReservedWebdavNamespace(object.key, sidecarConfig) || entries.get(object.key)?.object) continue;
+			entries.set(object.key, { key: object.key, object, isCollection: isCollectionObject(object) });
+			checkEntryLimit(entries, maxEntries);
 		}
 
-		for (let childPrefix of r2Objects.delimitedPrefixes ?? []) {
+		for (let childPrefix of page.delimitedPrefixes ?? []) {
 			let childPath = trimTrailingSlash(childPrefix);
-			if (childPath === '' || isReservedWebdavNamespace(childPath, sidecarConfig)) {
+			if (childPath === '' || entries.has(childPath) || isReservedWebdavNamespace(childPath, sidecarConfig)) {
 				continue;
 			}
-			addListedResource(entries, { key: childPath, object: null, isCollection: true });
+			// 显式目录元数据由 collectSidecars 合并；此处只认真实对象形成的隐式子目录。
+			if (reserved.startsWith(childPrefix) && !(await hasNonInternalDescendants(bucket, childPath, sidecarConfig)))
+				continue;
+			addImplicitDirectory(entries, childPath, maxEntries);
 		}
+	}
+}
 
-		if (r2Objects.truncated) {
-			cursor = r2Objects.cursor;
+async function collectSidecars(
+	bucket: R2Bucket,
+	resourcePath: string,
+	sidecarConfig: SidecarConfig,
+	listing: ListingState,
+	maxEntries: number,
+	recursive: boolean,
+): Promise<void> {
+	let { entries } = listing;
+	let prefix = getCollectionPrefix(resourcePath);
+	function merge(key: string, state: Awaited<ReturnType<typeof listedSidecarState>>): void {
+		if (state.sidecar?.kind === 'directory') {
+			for (let parent of listedAncestors(key, prefix)) {
+				addImplicitDirectory(entries, parent, maxEntries);
+				// 浅层只展示第一段，不能把子目录的属性或创建时间带到隐式祖先。
+				if (!recursive) return;
+			}
+		} else if (!isDirectChildPath(resourcePath, key) && (!recursive || !entries.has(getParentPath(key)))) {
+			return;
 		}
-	} while (cursor !== undefined);
+		mergeListedSidecarEntry(entries, key, state);
+		checkEntryLimit(entries, maxEntries);
+	}
 
-	let sidecarChildren: {
-		resourcePath: string;
-		sidecarKey: string;
-		object: R2Object;
-		sidecar: ResourceSidecar | undefined;
-	}[] = [];
-	for await (let sidecarEntry of listDirectorySidecarChildren(bucket, resourcePath, sidecarConfig)) {
-		if (isReservedWebdavNamespace(sidecarEntry.resourcePath, sidecarConfig)) {
+	// 内联项直接合并；遇到旧格式时按原顺序批量读取，避免一次拉取整个目录。
+	let pending: ListedSidecar[] = [];
+	let possibleAdditions = 0;
+	async function flushSidecars(): Promise<void> {
+		// 等待本批全部结束；失败时不启动下一批，也不留下悬空的读取。
+		let states = await Promise.allSettled(pending.map((entry) => listedSidecarState(bucket, entry)));
+		for (let [index, state] of states.entries()) {
+			if (state.status === 'rejected') throw state.reason;
+			merge(pending[index].resourcePath, state.value);
+		}
+		pending.length = 0;
+		possibleAdditions = 0;
+	}
+	async function* candidates() {
+		let probePath: string | undefined;
+		let root = getDirectorySidecarRoot(sidecarConfig);
+		yield* listDescendantSidecars(bucket, resourcePath, sidecarConfig, {
+			recursive,
+			listing,
+			async finishPage(prefixes) {
+				if (pending.length) await flushSidecars();
+				for (let childPrefix of prefixes) {
+					let child = trimTrailingSlash(childPrefix.slice(root.length));
+					if (entries.has(child) || isReservedWebdavNamespace(child, sidecarConfig)) continue;
+					// 单个未知前缀只查该子树；多个合并为一次分页扫描，不逐目录发 LIST。
+					probePath ??= child;
+					if (probePath !== child) probePath = resourcePath;
+				}
+				return true;
+			},
+		});
+		if (probePath === undefined || entries.has(probePath)) return;
+		let probe = probePath;
+		for await (let entry of listDescendantSidecars(bucket, probe, sidecarConfig, {
+			async finishPage() {
+				if (pending.length) await flushSidecars();
+				return !entries.has(probe);
+			},
+		})) {
+			let slash = entry.resourcePath.indexOf('/', prefix.length);
+			if (slash < 0 || !isCanonicalResourcePath(entry.resourcePath)) continue;
+			listing.hasSidecar = true;
+			if (!entries.has(entry.resourcePath.slice(0, slash))) yield entry;
+			if (entries.has(probePath)) return;
+		}
+	}
+	for await (let entry of candidates()) {
+		if (recursive && hasFileAncestor(entries, entry.resourcePath, prefix)) continue;
+		if (entry.sidecar !== undefined && pending.length === 0) {
+			merge(entry.resourcePath, {
+				exists: true,
+				sidecar: entry.sidecar,
+				uploaded: entry.sidecar.uploaded ?? entry.uploaded,
+			});
 			continue;
 		}
-		sidecarChildren.push(sidecarEntry);
-	}
-	let sidecarStates = await Promise.all(
-		sidecarChildren.map((entry) => {
-			if (entry.sidecar !== undefined) {
-				return {
-					exists: true,
-					sidecar: entry.sidecar,
-					etag: entry.object.etag,
-					uploaded: entry.sidecar.uploaded ?? entry.object.uploaded,
-				};
-			}
-			return readResourceSidecarState(bucket, entry.sidecarKey);
-		}),
-	);
-	for (let index = 0; index < sidecarChildren.length; index++) {
-		let sidecarEntry = sidecarChildren[index];
-		let sidecarResult = sidecarStates[index];
-		mergeListedSidecarEntry(entries, sidecarEntry.resourcePath, sidecarResult);
-	}
-
-	for (let entry of entries.values()) {
-		yield entry;
-	}
-}
-
-export async function* listCollectionDescendants(
-	bucket: R2Bucket,
-	resourcePath: string,
-	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
-	maxEntries: number = Number.POSITIVE_INFINITY,
-): AsyncGenerator<ListedResource> {
-	let entries = new Map<string, ListedResource>();
-	let reachableCollections = new Set<string>();
-	let limit = Number.isFinite(maxEntries) ? maxEntries + 1 : Number.POSITIVE_INFINITY;
-	let collectionPrefix = getCollectionPrefix(resourcePath);
-	let reachedLimit = false;
-
-	let hasFileAncestor = (key: string): boolean => {
-		let remainder = key.slice(collectionPrefix.length);
-		let searchFrom = 0;
-		for (;;) {
-			let slash = remainder.indexOf('/', searchFrom);
-			if (slash === -1) {
-				return false;
-			}
-			let ancestor = collectionPrefix + remainder.slice(0, slash);
-			let entry = entries.get(ancestor);
-			if (entry?.object && !entry.isCollection) {
-				return true;
-			}
-			searchFrom = slash + 1;
-		}
-	};
-
-	let addImplicitAncestors = (key: string): void => {
-		let remainder = key.slice(collectionPrefix.length);
-		let searchFrom = 0;
-		for (;;) {
-			let slash = remainder.indexOf('/', searchFrom);
-			if (slash === -1) {
-				return;
-			}
-			let ancestor = collectionPrefix + remainder.slice(0, slash);
-			if (!entries.has(ancestor)) {
-				entries.set(ancestor, { key: ancestor, object: null, isCollection: true });
-				reachableCollections.add(ancestor);
-				if (entries.size >= limit) {
-					reachedLimit = true;
-					return;
+		pending.push(entry);
+		// 已有路径只会更新元数据。目录刚好满额时也不能将这些读取退化成逐个串行请求。
+		if (!entries.has(entry.resourcePath)) {
+			possibleAdditions++;
+			if (recursive) {
+				for (let parent of listedAncestors(entry.resourcePath, prefix)) {
+					if (!entries.has(parent)) possibleAdditions++;
 				}
 			}
-			searchFrom = slash + 1;
 		}
-	};
+		if (pending.length >= SIDECAR_READ_BATCH_SIZE || entries.size + possibleAdditions > maxEntries) {
+			await flushSidecars();
+		}
+	}
+}
+
+function listedSidecarState(bucket: R2Bucket, entry: ListedSidecar) {
+	return entry.sidecar === undefined
+		? readResourceSidecarState(bucket, entry.sidecarKey)
+		: { exists: true, sidecar: entry.sidecar, uploaded: entry.sidecar.uploaded ?? entry.uploaded };
+}
+
+async function collectDescendants(
+	bucket: R2Bucket,
+	resourcePath: string,
+	sidecarConfig: SidecarConfig,
+	listing: ListingState,
+	maxEntries: number,
+): Promise<void> {
+	let { entries } = listing;
+	let collectionPrefix = getCollectionPrefix(resourcePath);
 
 	for await (let object of listAll(bucket, collectionPrefix, true, ['httpMetadata', 'customMetadata'])) {
-		if (reachedLimit) {
-			break;
-		}
-		if (isReservedWebdavNamespace(object.key, sidecarConfig) || hasFileAncestor(object.key)) {
+		if (
+			isReservedWebdavNamespace(object.key, sidecarConfig) ||
+			hasFileAncestor(entries, object.key, collectionPrefix)
+		) {
 			continue;
 		}
-		addImplicitAncestors(object.key);
-		if (reachedLimit) {
-			break;
-		}
+		for (let parent of listedAncestors(object.key, collectionPrefix)) addImplicitDirectory(entries, parent, maxEntries);
 		let isCollection = isCollectionObject(object);
 		entries.set(object.key, { key: object.key, object, isCollection });
-		if (isCollection) {
-			reachableCollections.add(object.key);
-		} else {
-			reachableCollections.delete(object.key);
-		}
-		if (entries.size >= limit) {
-			reachedLimit = true;
-		}
-	}
-
-	if (!reachedLimit) {
-		for await (let sidecarEntry of listDirectorySidecarEntries(bucket, resourcePath, sidecarConfig)) {
-			let sidecarPath = sidecarEntry.resourcePath;
-			if (
-				sidecarPath === resourcePath ||
-				!isSameOrDescendantPath(resourcePath, sidecarPath) ||
-				isReservedWebdavNamespace(sidecarPath, sidecarConfig)
-			) {
-				continue;
-			}
-			let parentPath = getParentPath(sidecarPath);
-			if (parentPath !== resourcePath && !reachableCollections.has(parentPath)) {
-				continue;
-			}
-
-			let sidecarResult =
-				sidecarEntry.sidecar !== undefined
-					? {
-							exists: true,
-							sidecar: sidecarEntry.sidecar,
-							uploaded: sidecarEntry.sidecar.uploaded ?? sidecarEntry.object.uploaded,
-						}
-					: await readResourceSidecarState(bucket, sidecarEntry.sidecarKey);
-			if (!sidecarResult.exists) {
-				continue;
-			}
-			mergeListedSidecarEntry(entries, sidecarPath, sidecarResult);
-			if (entries.get(sidecarPath)?.isCollection) {
-				reachableCollections.add(sidecarPath);
-			}
-			if (entries.size >= limit) {
-				reachedLimit = true;
-				break;
-			}
-		}
-	}
-
-	let listed = [...entries.values()].sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
-	for (let index = 0; index < listed.length && index < limit; index++) {
-		yield listed[index];
+		checkEntryLimit(entries, maxEntries);
 	}
 }
 
@@ -562,6 +571,7 @@ export async function resolveResource(
 	bucket: R2Bucket,
 	resourcePath: string,
 	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
+	{ hasDescendants }: { hasDescendants?: boolean } = {},
 ): Promise<{ object: R2Object | null; isCollection: boolean } | null> {
 	if (resourcePath === '') {
 		return { object: null, isCollection: true };
@@ -578,24 +588,19 @@ export async function resolveResource(
 			return { object: resource, isCollection: true };
 		}
 
-		let directory = sidecarResult.sidecar ?? { kind: 'directory' };
-		let customMetadata = mergeDirectoryMetadata(resource.customMetadata, directory);
-		let object = customMetadata ? ({ ...resource, customMetadata } as R2Object) : resource;
-		return { object, isCollection: true };
+		let customMetadata = mergeSidecarMetadata(resource.customMetadata, sidecarResult.sidecar ?? { kind: 'directory' });
+		return { object: { ...resource, customMetadata } as R2Object, isCollection: true };
 	}
 
 	let virtual = await resolveVirtualCollection(bucket, resourcePath, sidecarConfig);
 	if (virtual !== null) {
 		return { object: virtual, isCollection: true };
 	}
-	if (await hasNonInternalDescendants(bucket, resourcePath, sidecarConfig)) {
-		return { object: null, isCollection: true };
-	}
-	if (await hasSidecarDescendants(bucket, resourcePath, sidecarConfig)) {
-		return { object: null, isCollection: true };
-	}
-
-	return null;
+	// 只读枚举推迟判断；写操作可复用同一守卫内已完成的检查，包括已确认的空清单。
+	hasDescendants ??=
+		(await hasNonInternalDescendants(bucket, resourcePath, sidecarConfig)) ||
+		(await hasSidecarDescendants(bucket, resourcePath, sidecarConfig));
+	return hasDescendants ? { object: null, isCollection: true } : null;
 }
 
 export async function withFileSidecarMetadata(
@@ -612,7 +617,7 @@ export async function withFileSidecarMetadata(
 	}
 	return {
 		...object,
-		customMetadata: mergeFileMetadata(object.customMetadata, state.sidecar),
+		customMetadata: mergeSidecarMetadata(object.customMetadata, state.sidecar),
 	} as R2Object;
 }
 
@@ -625,38 +630,49 @@ export async function hasCollectionResourceOrImplicit(
 	return resolved?.isCollection ?? false;
 }
 
-type DirectoryTransferOptions = {
+// 仅供同一个 MOVE 在写守卫内复用；不要跨请求保留源清单。
+export type MoveSourceListing = {
+	objects: R2Object[];
+	sidecars: Omit<ListedSidecar, 'uploaded'>[];
+	lockScope?: LockDetails['scope'];
+	replayKeys?: string[];
+	pendingMove?: boolean;
+};
+
+export type DirectoryTransferOptions = {
 	deleteSource?: boolean;
 	includeDescendants?: boolean;
 	mapSidecar?: (sidecar: ResourceSidecar, destinationResourcePath: string) => ResourceSidecar;
+	overwriteKeys?: Set<string>;
+	moveSource?: MoveSourceListing;
 };
 
-async function loadDirectorySidecarTransfer(
-	bucket: R2Bucket,
-	sourceKey: string,
-	destinationKey: string,
-	mapSidecar: (sidecar: ResourceSidecar, destinationResourcePath: string) => ResourceSidecar,
-	destinationResourcePath: string,
-	loadedSidecar?: ResourceSidecar,
-): Promise<{ destinationKey: string; sourceKey: string; sidecar: ResourceSidecar } | null> {
-	let parsed = loadedSidecar;
-	if (parsed === undefined) {
-		let source = await bucket.get(sourceKey);
-		if (source === null) {
-			return null;
-		}
-		let payload = await new Response(source.body).text();
-		parsed = parseResourceSidecar(payload);
-	}
-	if (parsed === undefined) {
-		return null;
-	}
+type LegacyMarkerTransfer = {
+	marker: R2Object;
+	sidecar: DirectorySidecar;
+	sourceVersion?: string;
+	written?: { key: string; version: string; sidecar: ResourceSidecar };
+};
 
-	return {
-		destinationKey,
-		sourceKey,
-		sidecar: mapSidecar(parsed, destinationResourcePath),
-	};
+async function verifyMarkerMove(
+	bucket: R2Bucket,
+	entry: LegacyMarkerTransfer,
+	sidecarConfig: SidecarConfig,
+): Promise<void> {
+	let { marker, written, sourceVersion } = entry;
+	if (!written?.version) throw new DirectoryTransferConflictError('Missing MOVE target version');
+	let expected = { version: written.version, body: serializeResourceSidecar(written.sidecar) };
+	if (!(await readStoredDirectory(await bucket.get(written.key), expected))) {
+		throw new DirectoryTransferConflictError('Directory sidecar failed MOVE read-back');
+	}
+	// 相同的空正文 ETag 无法识别替换。R2 不支持条件 DELETE，版本复核不能代替写守卫。
+	let source = await readFreshHead(bucket, getDirectorySidecarKey(marker.key, sidecarConfig));
+	if (
+		(sourceVersion ? source?.version !== sourceVersion : source !== null) ||
+		(await readFreshHead(bucket, written.key))?.version !== written.version ||
+		(await readFreshHead(bucket, marker.key))?.version !== marker.version
+	)
+		throw new DirectoryTransferConflictError('Directory marker or sidecar changed during MOVE');
 }
 
 type BoundedTaskResult = {
@@ -665,7 +681,7 @@ type BoundedTaskResult = {
 	error: unknown;
 };
 
-async function runBoundedTasks<T>(
+export async function runBoundedTasks<T>(
 	items: readonly T[],
 	concurrency: number,
 	worker: (item: T, index: number, shouldStop: () => boolean) => Promise<boolean>,
@@ -699,6 +715,13 @@ async function runBoundedTasks<T>(
 	return { stopped, failed, error };
 }
 
+export async function deleteInBatches(bucket: R2Bucket, keys: string[]): Promise<void> {
+	for (let start = 0; start < keys.length; start += R2_DELETE_BATCH_SIZE) {
+		// 逐批经过写保护；失败立即停止，不在小批次额外复制数组。
+		await bucket.delete(keys.length <= R2_DELETE_BATCH_SIZE ? keys : keys.slice(start, start + R2_DELETE_BATCH_SIZE));
+	}
+}
+
 export async function transferDirectoryResources(
 	bucket: R2Bucket,
 	sourcePath: string,
@@ -711,21 +734,63 @@ export async function transferDirectoryResources(
 	let deleteSource = options.deleteSource ?? false;
 	let mapSidecar = options.mapSidecar ?? ((sidecar: ResourceSidecar) => sidecar);
 
-	let sidecarEntries: {
-		resourcePath: string;
-		sidecarKey: string;
-		object: R2Object;
-		sidecar: ResourceSidecar | undefined;
-	}[] = [];
-	for await (let entry of listDirectorySidecarEntries(bucket, sourcePath, sidecarConfig)) {
-		sidecarEntries.push(entry);
-	}
-	if (!includeDescendants) {
-		sidecarEntries = sidecarEntries.filter((entry) => entry.resourcePath === sourcePath);
+	let moveSource = options.moveSource;
+	let prefix = getCollectionPrefix(sourcePath);
+	function targetPath(key: string): string {
+		if (!isCanonicalResourcePath(key)) throw new DirectoryTransferConflictError('Ambiguous source path');
+		let target = key === sourcePath ? destination : joinResourcePath(destination, key.slice(prefix.length));
+		if (isReservedWebdavNamespace(target, sidecarConfig)) {
+			throw new DirectoryTransferConflictError('Reserved destination path');
+		}
+		return target;
 	}
 
-	let sidecarPaths = new Set(sidecarEntries.map((entry) => entry.resourcePath));
-	let legacyMarkers: { resourcePath: string; object: R2Object; sidecar: DirectorySidecar }[] = [];
+	let pendingKey = pendingMoveKey(sourcePath, sidecarConfig);
+	// 浅复制不枚举后代；只在即将覆盖已有目标时单独核对本目录的屏障。
+	if (moveSource?.pendingMove || (!includeDescendants && options.overwriteKeys && (await bucket.head(pendingKey)))) {
+		throw new DirectoryTransferConflictError('Source contains an unfinished MOVE');
+	}
+	let sidecarEntries: MoveSourceListing['sidecars'] = [];
+	let sourceKey = getDirectorySidecarKey(sourcePath, sidecarConfig);
+	let sourceState = await readResourceSidecarState(bucket, sourceKey, { metadataFirst: true });
+	if (sourceState.exists) {
+		if (!sourceState.sidecar) throw new DirectoryTransferConflictError('Invalid source sidecar');
+		sidecarEntries.push({ resourcePath: sourcePath, sidecarKey: sourceKey, sidecar: sourceState.sidecar });
+	}
+	if (moveSource) {
+		for (let entry of moveSource.sidecars) {
+			if (!entry.sidecar) throw new DirectoryTransferConflictError('Invalid source sidecar');
+			sidecarEntries.push(entry);
+		}
+	} else if (includeDescendants) {
+		for await (let entry of listDescendantSidecars(bucket, sourcePath, sidecarConfig, { forTransfer: true })) {
+			sidecarEntries.push(entry);
+		}
+	}
+
+	// 必须先解析旧版正文再判断类型。目录 sidecar 不拥有同名文件的旧属性，反之亦然。
+	let sidecars = new Map<string, ResourceSidecar>();
+	let sidecarLoadResult = await runBoundedTasks(sidecarEntries, DIRECTORY_TRANSFER_CONCURRENCY, async (entry) => {
+		let parsed = entry.sidecar;
+		if (!parsed) {
+			let source = await bucket.get(entry.sidecarKey);
+			if (!source) return false;
+			parsed = parseResourceSidecar(await new Response(source.body).text());
+			if (!parsed) throw new DirectoryTransferConflictError('Invalid source sidecar');
+		}
+		sidecars.set(entry.resourcePath, parsed);
+		return true;
+	});
+	if (sidecarLoadResult.failed) throw sidecarLoadResult.error;
+	if (sidecarLoadResult.stopped) return false;
+	let legacyMarkers: LegacyMarkerTransfer[] = [];
+	function planLegacyMarker(object: R2Object): void {
+		let sidecar = convertDirectoryMarker(object);
+		if (!sidecar) throw new DirectoryTransferConflictError('Unrepresentable directory marker');
+		legacyMarkers.push({ marker: object, sidecar });
+	}
+	let rootObject = await bucket.head(sourcePath);
+	if (rootObject && isCollectionObject(rootObject)) planLegacyMarker(rootObject);
 	let fileTransfers: {
 		customMetadata: Record<string, string>;
 		httpMetadata?: R2HTTPMetadata;
@@ -735,16 +800,11 @@ export async function transferDirectoryResources(
 	let deleteKeys: string[] = [];
 
 	if (includeDescendants) {
-		for await (let object of listAll(bucket, getCollectionPrefix(sourcePath), true)) {
+		for await (let object of moveSource?.objects ?? listAll(bucket, prefix, true)) {
+			if (isReservedWebdavNamespace(object.key, sidecarConfig)) continue;
+			let targetKey = targetPath(object.key);
 			if (isCollectionObject(object)) {
-				let legacy = readLegacyDirectoryMarker(object.customMetadata);
-				if (legacy !== undefined) {
-					legacyMarkers.push({
-						resourcePath: object.key,
-						object,
-						sidecar: legacyMarkerToSidecar(legacy),
-					});
-				}
+				planLegacyMarker(object);
 				if (deleteSource) {
 					deleteKeys.push(object.key);
 				}
@@ -752,14 +812,14 @@ export async function transferDirectoryResources(
 			}
 			fileTransfers.push({
 				customMetadata: mapMetadata(
-					sidecarPaths.has(object.key)
-						? ({ ...object, customMetadata: stripFileMetadata(object.customMetadata) } as R2Object)
+					sidecars.get(object.key)?.kind === 'file'
+						? ({ ...object, customMetadata: stripLocksAndDeadProperties(object.customMetadata) } as R2Object)
 						: object,
-					getTransferTargetPath(destination, getCollectionPrefix(sourcePath), object.key),
+					targetKey,
 				),
 				httpMetadata: object.httpMetadata,
 				sourceKey: object.key,
-				targetKey: getTransferTargetPath(destination, getCollectionPrefix(sourcePath), object.key),
+				targetKey,
 			});
 			if (deleteSource) {
 				deleteKeys.push(object.key);
@@ -767,61 +827,45 @@ export async function transferDirectoryResources(
 		}
 	}
 
-	let rootObject = await bucket.head(sourcePath);
-	if (rootObject !== null && isCollectionObject(rootObject)) {
-		let legacy = readLegacyDirectoryMarker(rootObject.customMetadata);
-		if (legacy !== undefined) {
-			legacyMarkers.push({
-				resourcePath: sourcePath,
-				object: rootObject,
-				sidecar: legacyMarkerToSidecar(legacy),
-			});
-		}
-		if (deleteSource) {
-			deleteKeys.push(sourcePath);
-		}
+	// 写计划已持有必要字段，不在上传期间同时保留整份 R2 列举结果。
+	if (moveSource) {
+		moveSource.objects.length = 0;
+		moveSource.sidecars.length = 0;
 	}
 
-	let loadedSidecarTransfers: ({
-		destinationKey: string;
-		sourceKey: string;
-		sidecar: ResourceSidecar;
-	} | null)[] = new Array(sidecarEntries.length);
-	let sidecarLoadResult = await runBoundedTasks(
-		sidecarEntries,
-		DIRECTORY_TRANSFER_CONCURRENCY,
-		async (entry, index, shouldStop) => {
-			let destinationResourcePath = getTransferTargetDirectoryPath(sourcePath, destination, entry.resourcePath);
-			let loaded = await loadDirectorySidecarTransfer(
-				bucket,
-				entry.sidecarKey,
-				getDirectorySidecarKey(destinationResourcePath, sidecarConfig),
-				mapSidecar,
-				destinationResourcePath,
-				entry.sidecar,
-			);
-			if (shouldStop()) {
-				return false;
+	// 已有 sidecar 的普通读取会忽略非法字段、优先使用内联值。淘汰旧标记必须再核对原始正文。
+	let preflight = await runBoundedTasks(legacyMarkers, DIRECTORY_TRANSFER_CONCURRENCY, async (entry) => {
+		let { marker } = entry;
+		if (deleteSource && (!marker.version || (await readFreshHead(bucket, marker.key))?.version !== marker.version)) {
+			throw new DirectoryTransferConflictError('Directory marker changed before MOVE');
+		}
+		let scanned = sidecars.get(marker.key);
+		if (scanned) {
+			let stored = await bucket.get(getDirectorySidecarKey(marker.key, sidecarConfig));
+			let verified = stored && (await readMatchingDirectory(stored, marker));
+			// 即使空标记以 sidecar 为准，也不能在锁检查后换成另一份状态。
+			if (
+				!verified ||
+				(deleteSource && !stored?.version) ||
+				scanned.kind !== 'directory' ||
+				(scanned.uploaded && scanned.uploaded.getTime() !== verified.uploaded.getTime()) ||
+				!matchesDirectoryMetadata(verified, scanned)
+			) {
+				throw new DirectoryTransferConflictError('Directory sidecar conflicts with a legacy marker');
 			}
-			loadedSidecarTransfers[index] = loaded;
-			return loaded !== null;
-		},
-	);
-	if (sidecarLoadResult.failed) {
-		throw sidecarLoadResult.error;
-	}
-	if (sidecarLoadResult.stopped) {
-		return false;
-	}
+			entry.sidecar = verified;
+			entry.sourceVersion = stored?.version;
+			sidecars.delete(marker.key);
+		}
+		return true;
+	});
+	if (preflight.failed) throw preflight.error;
 
-	let legacyTransfers = legacyMarkers
-		.filter((entry) => !sidecarPaths.has(entry.resourcePath))
-		.map((entry) => ({
-			sidecar: mapSidecar(entry.sidecar, getTransferTargetDirectoryPath(sourcePath, destination, entry.resourcePath)),
-			targetPath: getTransferTargetDirectoryPath(sourcePath, destination, entry.resourcePath),
-		}));
-
+	// 复用目标锁检查收集的旧键。覆盖过的键既不能被回滚删除，也不再是待清理的旧键。
 	let writtenTargetKeys: string[] = [];
+	function recordWrite(key: string): void {
+		if (!options.overwriteKeys?.delete(key)) writtenTargetKeys.push(key);
+	}
 	let writeTasks: ((shouldStop: () => boolean) => Promise<boolean>)[] = [];
 	for (const entry of fileTransfers) {
 		writeTasks.push(async (shouldStop) => {
@@ -830,59 +874,76 @@ export async function transferDirectoryResources(
 				return false;
 			}
 			if (shouldStop()) {
+				discardUnreadBody(source);
 				return true;
 			}
 			await bucket.put(entry.targetKey, source.body, {
-				httpMetadata: entry.httpMetadata ?? source.httpMetadata,
+				httpMetadata: source.httpMetadata ?? entry.httpMetadata,
 				customMetadata: entry.customMetadata,
 			});
-			writtenTargetKeys.push(entry.targetKey);
+			recordWrite(entry.targetKey);
 			return true;
 		});
 	}
-	for (const loadedTransfer of loadedSidecarTransfers) {
-		if (loadedTransfer === null) {
-			return false;
+	function planSidecar(resourcePath: string, source: ResourceSidecar, legacy?: LegacyMarkerTransfer): void {
+		let target = targetPath(resourcePath);
+		let key = getDirectorySidecarKey(target, sidecarConfig);
+		let sidecar = mapSidecar(source, target);
+		writeTasks.push(async () => {
+			let result = await putResourceSidecar(bucket, key, sidecar);
+			if (legacy && deleteSource && result) legacy.written = { key, version: result.version, sidecar };
+			recordWrite(key);
+			return true;
+		});
+	}
+	for (const [path, sidecar] of sidecars) planSidecar(path, sidecar);
+	for (const entry of legacyMarkers) planSidecar(entry.marker.key, entry.sidecar, entry);
+
+	if (!writeTasks.length) return false;
+	let writeResult = await runBoundedTasks(
+		writeTasks,
+		DIRECTORY_TRANSFER_CONCURRENCY,
+		async (write, _index, shouldStop) => write(shouldStop),
+	);
+	if (writeResult.stopped) {
+		try {
+			await deleteInBatches(bucket, writtenTargetKeys);
+		} catch (error) {
+			console.error('Directory transfer rollback incomplete', { targetCount: writtenTargetKeys.length });
+			if (error instanceof LockMutationGuardLostError || !writeResult.failed) throw error;
+			throw new AggregateError([writeResult.error, error], 'Directory transfer and rollback failed');
 		}
-		writeTasks.push(async () => {
-			await putResourceSidecar(bucket, loadedTransfer.destinationKey, loadedTransfer.sidecar);
-			writtenTargetKeys.push(loadedTransfer.destinationKey);
-			if (deleteSource) {
-				deleteKeys.push(loadedTransfer.sourceKey);
-			}
-			return true;
-		});
-	}
-	for (const transfer of legacyTransfers) {
-		writeTasks.push(async () => {
-			await writeDirectorySidecar(bucket, transfer.targetPath, transfer.sidecar, sidecarConfig);
-			writtenTargetKeys.push(getDirectorySidecarKey(transfer.targetPath, sidecarConfig));
-			return true;
-		});
+		if (writeResult.failed) throw writeResult.error;
+		return false;
 	}
 
-	let completed = false;
-	try {
-		let writeResult = await runBoundedTasks(
-			writeTasks,
-			DIRECTORY_TRANSFER_CONCURRENCY,
-			async (write, _index, shouldStop) => write(shouldStop),
-		);
-		if (writeResult.failed) {
-			throw writeResult.error;
-		}
-		if (writeResult.stopped) {
-			return false;
-		}
-		completed = true;
-	} finally {
-		if (!completed && writtenTargetKeys.length > 0) {
-			await bucket.delete(writtenTargetKeys).catch(() => {});
-		}
+	if (deleteSource && legacyMarkers.length) {
+		// 版本冲突时保留双方。回滚新键可能误删并发写入的其他版本。
+		let checked = await runBoundedTasks(legacyMarkers, DIRECTORY_TRANSFER_CONCURRENCY, async (entry) => {
+			await verifyMarkerMove(bucket, entry, sidecarConfig);
+			return true;
+		});
+		if (checked.failed) throw checked.error;
 	}
-
-	if (deleteSource && deleteKeys.length > 0) {
-		await bucket.delete(deleteKeys);
+	if (options.overwriteKeys?.size) await deleteInBatches(bucket, [...options.overwriteKeys]);
+	if (deleteSource) {
+		// 全部目标写入成功后才开始删源；根目录元数据留到最后，失败时不回滚已完成的目标。
+		for (let entry of sidecarEntries) {
+			if (entry.resourcePath !== sourcePath) deleteKeys.push(entry.sidecarKey);
+		}
+		if (isCollectionObject(rootObject)) deleteKeys.push(sourcePath);
+		if (sourceState.exists) deleteKeys.push(sourceKey);
+		for (let key of moveSource?.replayKeys ?? []) deleteKeys.push(key);
+		// 跨批删源前持久化屏障。重试沿用源 sidecar 列举，不需要额外 GET；
+		// 不能与最后一批合删，也不能在 finally 中清除，否则无法区分部分成功和完整源。
+		if (deleteKeys.length > R2_DELETE_BATCH_SIZE) {
+			let pending = await bucket.put(pendingKey, JSON.stringify({ destination, count: deleteKeys.length }), {
+				onlyIf: { etagDoesNotMatch: '*' },
+			});
+			if (pending === null) throw new DirectoryTransferConflictError('MOVE cleanup already pending');
+		}
+		await deleteInBatches(bucket, deleteKeys);
+		if (deleteKeys.length > R2_DELETE_BATCH_SIZE) await bucket.delete([pendingKey]);
 	}
 
 	return true;
@@ -894,12 +955,22 @@ export async function deleteDirectorySidecars(
 	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
 ): Promise<void> {
 	let keys: string[] = [];
-	for await (let entry of listDirectorySidecarEntries(bucket, resourcePath, sidecarConfig)) {
-		keys.push(entry.sidecarKey);
+	let reserved = getSidecarPrefix(sidecarConfig);
+	let prefix = getDirectorySidecarRoot(sidecarConfig) + getCollectionPrefix(resourcePath);
+	let ownKey = getDirectorySidecarKey(resourcePath, sidecarConfig);
+	for await (let object of listAll(bucket, prefix, true, [])) {
+		if (object.key === ownKey) continue;
+		if (
+			isDirectorySidecarKey(object.key, sidecarConfig) ||
+			sidecarResourcePath(object.key, reserved, FILE_REMOVED_SUFFIX) !== null
+		) {
+			keys.push(object.key);
+		}
 	}
-	if (keys.length > 0) {
-		await bucket.delete(keys);
+	if ((await readResourceSidecarState(bucket, ownKey)).exists) {
+		keys.push(ownKey);
 	}
+	await deleteInBatches(bucket, keys);
 }
 
 async function writeStoredObject(
@@ -961,8 +1032,4 @@ export async function rewriteStoredObject(
 		httpMetadata,
 		customMetadata,
 	});
-}
-
-function getTransferTargetPath(destination: string, sourcePrefix: string, sourceKey: string): string {
-	return joinResourcePath(destination, sourceKey.slice(sourcePrefix.length));
 }

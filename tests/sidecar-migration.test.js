@@ -6,6 +6,8 @@ import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 import { readDirectorySidecarState, readLegacyDirectoryMarker } from '../src/domain/directories.js';
+import { createRequestReadCacheBucket } from '../src/domain/request-cache.js';
+import { handleCopy, handleMove } from '../src/webdav/index.js';
 
 const { migrateDirectorySidecars } = await import(
 	pathToFileURL(path.resolve('scripts/migrate-directory-sidecars.mjs')).href
@@ -130,6 +132,266 @@ function createBucket() {
 		},
 	};
 }
+
+function transfer(bucket, method, headers = {}) {
+	const request = new Request('http://example.com/docs/', {
+		method,
+		headers: { Destination: '/archive/', ...headers },
+	});
+	const handler = method === 'MOVE' ? handleMove : handleCopy;
+	return handler(request, bucket, { sidecarPrefix: '.meta' });
+}
+
+const propertyKey = 'dead_property:urn%3Atest:name';
+const property = { namespaceURI: 'urn:test', localName: 'name', prefix: null, valueXml: '值' };
+const activeLock = {
+	token: 'legacy-lock',
+	depth: 'infinity',
+	scope: 'exclusive',
+	timeout: 'Second-60',
+	root: '/docs/',
+	expiresAt: Date.now() + 600_000,
+};
+
+async function assertRefused(bucket, operation, key) {
+	const before = structuredClone(bucket.objects);
+	if (operation === 'COPY' || operation === 'MOVE') {
+		const response = await transfer(bucket, operation);
+		assert.equal(response.status, 409, `${operation} ${key}`);
+	} else {
+		const result = await migrateDirectorySidecars(bucket, { ...apply, prefix: key, dryRun: operation === 'dry-run' });
+		assert.equal(result.conflicts, 1, `${operation} ${key}`);
+		assert.equal(result.writtenSidecars, 0);
+		assert.equal(result.deletedLegacyMarkers, 0);
+	}
+	assert.deepEqual(bucket.mutations, []);
+	assert.deepEqual(bucket.objects, before);
+}
+
+for (const operation of ['dry-run', 'apply', 'COPY', 'MOVE']) {
+	test(`${operation} rejects ambiguous and normalized timestamps even when Date.parse matches the marker`, async () => {
+		for (const uploaded of ['2024-01-01T08:00:00', '2024-01-01', '2024-02-31T00:00:00Z', '2024-01-01T00:00:00.0001Z']) {
+			const bucket = createBucket();
+			bucket.marker.uploaded = new Date(uploaded);
+			bucket.seed(destination, JSON.stringify({ kind: 'directory', uploaded }));
+			await assertRefused(bucket, operation, 'docs');
+		}
+	});
+
+	test(`${operation} checks raw sidecar, inline, props and effective time before retiring a marker`, async () => {
+		for (const [fields, customMetadata] of [
+			[{ unknown: true }],
+			[{ uploaded: '2024-01-01T00:00:00.001Z' }],
+			[{ props: { [propertyKey]: { ...property, valueXml: '<broken>' } } }],
+			[{ props: { [propertyKey]: { ...property, attributes: { 'xml:lang': 'fr' } } } }],
+			[{ locks: [{ ...activeLock, expiresAt: 1, extra: 'keep' }] }],
+			[{}, { sidecar: '{"kind":"file"}' }],
+			[{}, { other: 'keep' }],
+		]) {
+			for (const key of ['docs', 'docs/sub']) {
+				const bucket = createBucket();
+				const marker = bucket.seed(key, '', { ...bucket.marker.customMetadata });
+				if (fields.props) marker.customMetadata[propertyKey] = JSON.stringify(property);
+				bucket.seed(`.meta/${key}.json`, JSON.stringify({ kind: 'directory', ...fields }), customMetadata);
+				await assertRefused(bucket, operation, key);
+			}
+		}
+	});
+
+	test(`${operation} keeps the authoritative sidecar of a scrubbed marker, including XML attributes and lock`, async () => {
+		const bucket = createBucket();
+		const props = { [propertyKey]: { ...property, attributes: { 'xml:lang': 'zh-CN' } } };
+		const body = JSON.stringify({
+			kind: 'directory',
+			props,
+			locks: [activeLock],
+			uploaded: '2024-01-01T08:00:00+08:00',
+		});
+		const existing = bucket.seed(destination, body, { sidecar: body });
+		existing.uploaded = new Date('2025-01-01T00:00:00Z');
+		if (operation === 'MOVE' || operation === 'COPY') {
+			const response = await transfer(bucket, operation, { If: `(<urn:uuid:${activeLock.token}>)` });
+			assert.equal(response.status, 201);
+			const target = await readDirectorySidecarState(bucket, '.meta/archive.json');
+			assert.deepEqual(target.uploaded, bucket.marker.uploaded);
+			assert.deepEqual(target.sidecar.uploaded, bucket.marker.uploaded);
+			assert.deepEqual(target.sidecar.props, props);
+			assert.deepEqual(
+				target.sidecar.locks,
+				operation === 'COPY' ? undefined : [{ ...activeLock, owner: undefined, root: '/archive/' }],
+			);
+		} else {
+			const summary = await migrateDirectorySidecars(bucket, { ...apply, dryRun: operation === 'dry-run' });
+			assert.equal(summary.conflicts, 0);
+			assert.equal(summary.validatedSidecars, 1);
+			assert.equal(summary.deletedLegacyMarkers, 1);
+			assert.equal(bucket.objects.get(destination), existing);
+		}
+		assert.equal(bucket.objects.has('docs'), operation === 'COPY' || operation === 'dry-run');
+	});
+
+	test(`${operation} refuses markers with unreadable XML or a mismatched property key`, async () => {
+		for (const change of [
+			{ valueXml: '<broken>' },
+			{ valueXml: '</extra>' },
+			{ valueXml: '<child attr="<"/>' },
+			{ valueXml: '<x:unknown />' },
+			{ valueXml: '<response xmlns="DAV:" />' },
+			{ attributes: { 'xml:lang': '\0' } },
+			{ localName: 'not a name' },
+			{ localName: 'other' },
+			{ prefix: 'xmlns' },
+			{ unknownField: 'retain' },
+		]) {
+			for (const existing of [false, true]) {
+				const bucket = createBucket();
+				const value = { ...property, ...change };
+				bucket.marker.customMetadata[propertyKey] = JSON.stringify(value);
+				if (existing) bucket.seed(destination, JSON.stringify({ kind: 'directory', props: { [propertyKey]: value } }));
+				await assertRefused(bucket, operation, 'docs');
+			}
+		}
+	});
+
+	test(`${operation} refuses non-canonical R2 marker keys before any write`, async () => {
+		for (const key of ['docs/a\\b', 'docs/a\0b', 'docs//a', 'docs/./a', 'docs/../a']) {
+			const bucket = createBucket();
+			bucket.seed(key, '', bucket.marker.customMetadata);
+			await assertRefused(bucket, operation, key);
+		}
+	});
+
+	test(`${operation} keeps legacy markers with HTTP or unmapped metadata, even with sidecars`, async () => {
+		for (const fields of [
+			{ httpMetadata: { contentLanguage: 'zh-CN', contentType: 'httpd/unix-directory' } },
+			{ httpMetadata: { contentLanguage: 'zh-CN' } },
+			{ httpMetadata: { contentType: 'httpd/unix-directory' } },
+			{ httpMetadata: { cacheExpiry: new Date('2030-01-01T00:00:00Z') } },
+			{ customMetadata: { resourcetype: '<collection />', projectcode: 'ABC' } },
+		]) {
+			for (const key of ['docs/nested', 'docs']) {
+				for (const existing of [false, true]) {
+					const bucket = createBucket();
+					Object.assign(bucket.seed(key, '', bucket.marker.customMetadata), fields);
+					if (existing) bucket.seed(`.meta/${key}.json`, '{"kind":"directory"}');
+					bucket.seed('docs/a', 'new');
+					bucket.seed('archive/a', 'keep');
+					await assertRefused(bucket, operation, key);
+				}
+			}
+		}
+	});
+}
+
+for (const operation of ['dry-run', 'apply', 'MOVE']) {
+	test(`${operation} cannot retire a marker or a paired sidecar with no observable version`, async () => {
+		for (const key of ['docs', destination]) {
+			const bucket = createBucket();
+			bucket.seed(destination, '{"kind":"directory"}');
+			delete bucket.objects.get(key).version;
+			await assertRefused(bucket, operation, 'docs');
+		}
+	});
+}
+
+test('MOVE rejects a new lock between the recursive authorization scan and the raw sidecar check', async () => {
+	const bucket = createBucket();
+	const key = '.meta/docs/sub.json';
+	const body = '{"kind":"directory"}';
+	bucket.seed('docs/sub', '', bucket.marker.customMetadata);
+	bucket.seed(key, body, { sidecar: body });
+	const list = bucket.list;
+	bucket.list = async (options) => {
+		const page = await list(options);
+		if (options.prefix === '.meta/docs/') {
+			const updated = JSON.stringify({ kind: 'directory', locks: [{ ...activeLock, root: '/docs/sub/' }] });
+			bucket.seed(key, updated, { sidecar: updated });
+		}
+		return page;
+	};
+	const response = await transfer(createRequestReadCacheBucket(bucket), 'MOVE');
+	assert.equal(response.status, 409);
+	assert.ok(bucket.objects.has('docs/sub'));
+	assert.ok(bucket.objects.has(key));
+	assert.deepEqual(bucket.mutations, []);
+});
+
+test('MOVE rechecks original and target versions through the request cache before deleting anything', async () => {
+	for (const prefix of ['docs', 'docs/sub']) {
+		const sidecar = `.meta/${prefix}.json`;
+		const target = sidecar.replace('docs', 'archive');
+		for (const changed of [prefix, sidecar, target, 'new sidecar']) {
+			const bucket = createBucket();
+			bucket.seed(prefix, '', bucket.marker.customMetadata);
+			if (changed !== 'new sidecar') bucket.seed(sidecar, '{"kind":"directory"}');
+			const put = bucket.put;
+			bucket.put = async (...args) => {
+				const written = await put(...args);
+				if (args[0] === target) {
+					if (changed === 'new sidecar') bucket.seed(sidecar, '{"kind":"directory"}');
+					else {
+						const item = bucket.objects.get(changed);
+						bucket.seed(changed, item.body, item.customMetadata);
+					}
+				}
+				return written;
+			};
+			const response = await transfer(createRequestReadCacheBucket(bucket), 'MOVE');
+			assert.equal(response.status, 409, changed);
+			assert.equal(
+				bucket.mutations.some(([operation]) => operation === 'delete'),
+				false,
+			);
+			for (const key of [prefix, sidecar, target]) assert.ok(bucket.objects.has(key));
+		}
+	}
+});
+
+for (const operation of ['MOVE', 'migration']) {
+	test(`${operation} cancels an untrusted read-back stream on version conflict and keeps both keys`, async () => {
+		const bucket = createBucket();
+		const target = operation === 'MOVE' ? '.meta/archive.json' : destination;
+		const get = bucket.get;
+		let cancelled = 0;
+		bucket.get = async (key) => {
+			const object = await get(key);
+			if (key !== target || !object) return object;
+			return {
+				...object,
+				version: 'replacement',
+				body: new ReadableStream({
+					cancel() {
+						cancelled++;
+						throw new Error('cancellation failed');
+					},
+				}),
+				text: () => assert.fail('must not consume an unrelated version'),
+			};
+		};
+		if (operation === 'MOVE') assert.equal((await transfer(bucket, 'MOVE')).status, 409);
+		else assert.equal((await migrateDirectorySidecars(bucket, apply)).conflicts, 1);
+		assert.equal(cancelled, 1);
+		assert.equal(bucket.objects.get('docs'), bucket.marker);
+		assert.ok(bucket.objects.has(target));
+		assert.deepEqual(bucket.mutations, [['put', target]]);
+	});
+}
+
+test('MOVE verifies both stored representations even when PUT and GET report the same version', async () => {
+	for (const change of ['body', 'inline', 'both']) {
+		const bucket = createBucket();
+		bucket.marker.customMetadata.lock_records = JSON.stringify([activeLock]);
+		const put = bucket.put;
+		bucket.put = (key, body, options) => {
+			const withoutLock = JSON.stringify({ kind: 'directory', uploaded: bucket.marker.uploaded });
+			if (change !== 'body') options.customMetadata.sidecar = withoutLock;
+			return put(key, change === 'inline' ? body : withoutLock, options);
+		};
+		const response = await transfer(bucket, 'MOVE', { If: `(<urn:uuid:${activeLock.token}>)` });
+		assert.equal(response.status, 409, change);
+		assert.equal(bucket.objects.get('docs'), bucket.marker);
+	}
+});
 
 test('migration requires confirmed downtime for apply, not dry-run; invalid prefixes never reach R2', async () => {
 	const bucket = createBucket();

@@ -1,18 +1,21 @@
-import { LOCK_METADATA_KEYS } from '../../shared/constants';
+import { DAV_NAMESPACE, LOCK_METADATA_KEYS } from '../../shared/constants';
 import type { DeadProperty } from '../../shared/types';
 import { escapeXml, renderEmptyPropertyElement } from '../xml';
 import { getResourceHref, isCollectionObject } from '../../domain/path';
 
-const COMPUTED_LIVE_PROPERTIES = ['creationdate', 'getcontentlength', 'getetag', 'getlastmodified', 'resourcetype'];
+const PROTECTED_DAV_PROPERTIES = new Set([
+	...LOCK_METADATA_KEYS,
+	'creationdate',
+	'getcontentlength',
+	'getetag',
+	'getlastmodified',
+	'resourcetype',
+	'supportedlock',
+	'lockdiscovery',
+]);
 
-export function isProtectedProperty(propName: string | DeadProperty): boolean {
-	let localPropName = typeof propName === 'string' ? (propName.split(':').pop() ?? propName) : propName.localName;
-	return (
-		LOCK_METADATA_KEYS.includes(localPropName) ||
-		COMPUTED_LIVE_PROPERTIES.includes(localPropName) ||
-		localPropName === 'supportedlock' ||
-		localPropName === 'lockdiscovery'
-	);
+export function isProtectedProperty(property: DeadProperty): boolean {
+	return property.namespaceURI === DAV_NAMESPACE && PROTECTED_DAV_PROPERTIES.has(property.localName);
 }
 
 export function renderEmptyRequestedProperty(property: DeadProperty): string {

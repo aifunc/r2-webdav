@@ -1,31 +1,17 @@
-import { DAV_CLASS, INTERNAL_DELETE_FORWARD_HEADERS, SUPPORT_METHODS } from '../shared/constants';
-import { buildInternalDeleteIfHeader } from '../domain/locks';
+import { DAV_CLASS, SUPPORT_METHODS } from '../shared/constants';
+import { MAX_XML_BODY_BYTES } from '../shared/property-xml.js';
 import {
-	getParentPath,
 	getResourceHref,
 	hasConflictingCollectionDestination,
 	isReservedWebdavNamespace,
 	parseDestinationPath,
 } from '../domain/path';
-import {
-	hasCollectionResourceOrImplicit,
-	resolveResource,
-	transferDirectoryResources,
-	transferObject,
-} from '../domain/storage';
-import type { ResourceSidecar, SidecarConfig } from '../shared/types';
+import type { SidecarConfig } from '../shared/types';
 import { DEFAULT_SIDECAR_CONFIG } from '../shared/sidecar';
-import { buildResourceVersionHeaders } from './http/shared';
 
-export type ResponseDepthHandler = () => Promise<Response>;
 export type DestinationTarget = {
 	header: string;
 	path: string;
-};
-export type TransferResource = {
-	resourcePath: string;
-	object: R2Object | null;
-	isCollection: boolean;
 };
 type ResponseTemplateName = keyof typeof RESPONSE_TEMPLATES;
 
@@ -49,6 +35,10 @@ const RESPONSE_TEMPLATES = {
 	conflict: {
 		body: 'Conflict',
 		status: 409,
+	},
+	lengthRequired: {
+		body: 'Length Required',
+		status: 411,
 	},
 	preconditionFailed: {
 		body: 'Precondition Failed',
@@ -84,8 +74,6 @@ export function createTextResponse(templateName: ResponseTemplateName): Response
 				: undefined,
 	});
 }
-
-const MAX_XML_BODY_BYTES = 1024 * 1024;
 
 export async function readXmlBodyWithLimit(request: Request): Promise<string | null> {
 	let contentLength = Number(request.headers.get('Content-Length'));
@@ -183,11 +171,6 @@ export function parseOverwriteHeader(value: string | null): boolean | null {
 	return null;
 }
 
-export function resolveDepthHandler<T>(depth: string, handlers: Record<string, T>): T | null {
-	let normalized = normalizeDepthHeader(depth);
-	return normalized === null ? null : (handlers[normalized] ?? null);
-}
-
 export function resolveDestinationTarget(
 	request: Request,
 	resourcePath: string,
@@ -211,139 +194,4 @@ export function resolveDestinationTarget(
 		header: destinationHeader,
 		path: destination,
 	};
-}
-
-export async function ensureDestinationParentExists(
-	bucket: R2Bucket,
-	destination: string,
-	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
-): Promise<Response | null> {
-	let parentPath = getParentPath(destination);
-	if (await hasCollectionResourceOrImplicit(bucket, parentPath, sidecarConfig)) {
-		return null;
-	}
-
-	return createTextResponse('conflict');
-}
-
-export async function transferOrNotFound(
-	bucket: R2Bucket,
-	resource: R2Object,
-	destination: string,
-	customMetadata: Record<string, string>,
-	options: { deleteSource?: boolean } = {},
-): Promise<Response | Headers | null> {
-	let transferred = await transferObject(bucket, resource, destination, customMetadata, options);
-	return transferred ? buildResourceVersionHeaders(transferred) : createTextResponse('notFound');
-}
-
-export async function transferCollectionOrNotFound(
-	bucket: R2Bucket,
-	resourcePath: string,
-	destination: string,
-	mapMetadata: (object: R2Object, targetKey: string) => Record<string, string>,
-	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
-	options: {
-		deleteSource?: boolean;
-		includeDescendants?: boolean;
-		mapSidecar?: (sidecar: ResourceSidecar, destinationResourcePath: string) => ResourceSidecar;
-	} = {},
-): Promise<Response | null> {
-	let transferred = await transferDirectoryResources(
-		bucket,
-		resourcePath,
-		destination,
-		mapMetadata,
-		sidecarConfig,
-		options,
-	);
-	return transferred ? null : createTextResponse('notFound');
-}
-
-export function completeTransfer(
-	transferResponse: Response | Headers | null,
-	destinationExists: boolean,
-	destination: string,
-	isCollection: boolean,
-): Response {
-	if (transferResponse instanceof Response) {
-		return transferResponse;
-	}
-	return transferCompletedResponse(destinationExists, destination, isCollection, transferResponse ?? {});
-}
-
-export function validateCollectionDestination(
-	resourcePath: string,
-	isCollection: boolean,
-	destination: string,
-): Response | null {
-	if (isCollection && hasConflictingCollectionDestination(resourcePath, destination)) {
-		return createTextResponse('badRequest');
-	}
-
-	return null;
-}
-
-export function moveDestinationValidation(
-	resourcePath: string,
-	isCollection: boolean,
-	destination: string,
-): Response | null {
-	if (resourcePath === destination) {
-		return createTextResponse('badRequest');
-	}
-
-	return validateCollectionDestination(resourcePath, isCollection, destination);
-}
-
-export async function loadTransferResource(
-	bucket: R2Bucket,
-	resourcePath: string,
-	destination: string,
-	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
-	validateDestination: (
-		resourcePath: string,
-		isCollection: boolean,
-		destination: string,
-	) => Response | null = validateCollectionDestination,
-): Promise<TransferResource | Response> {
-	let resource = await resolveResource(bucket, resourcePath, sidecarConfig);
-	if (resource === null) {
-		return createTextResponse('notFound');
-	}
-
-	let validationResponse = validateDestination(resourcePath, resource.isCollection, destination);
-	return validationResponse ?? { resourcePath, object: resource.object, isCollection: resource.isCollection };
-}
-
-export function buildForwardedDeleteHeaders(request: Request, targetPath: string): Headers {
-	let headers = new Headers();
-	for (const headerName of INTERNAL_DELETE_FORWARD_HEADERS) {
-		if (headerName === 'If') {
-			continue;
-		}
-		let headerValue = request.headers.get(headerName);
-		if (headerValue !== null) {
-			headers.set(headerName, headerValue);
-		}
-	}
-
-	let ifHeader = buildInternalDeleteIfHeader(request.headers.get('If'), request.url, targetPath);
-	if (ifHeader !== null) {
-		headers.set('If', ifHeader);
-	}
-
-	return headers;
-}
-
-export async function resolveDepthTransfer(
-	depth: string,
-	handlers: Record<string, ResponseDepthHandler>,
-): Promise<Response> {
-	let depthHandler = resolveDepthHandler(depth, handlers);
-	if (depthHandler === null) {
-		return createTextResponse('badRequest');
-	}
-
-	return depthHandler();
 }

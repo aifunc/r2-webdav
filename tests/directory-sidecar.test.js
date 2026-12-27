@@ -11,11 +11,10 @@ import {
 	serializeDirectorySidecar,
 	serializeResourceSidecar,
 	readLegacyDirectoryMarker,
-	coalesceDirectoryMetadata,
-	getLegacyDirectoryMigrationPlan,
 	readResourceSidecarState,
 	SIDECAR_INLINE_METADATA_KEY,
 } from '../src/domain/directories.js';
+import { resolveResource } from '../src/domain/storage.js';
 import { decodeResourcePath, isReservedWebdavNamespace } from '../src/domain/path.js';
 import { DEFAULT_SIDECAR_PREFIX, resolveSidecarConfig } from '../src/shared/sidecar.js';
 import { dispatchHandler } from '../src/app/dispatch.js';
@@ -156,86 +155,39 @@ test('reads empty legacy marker when only resourcetype is set', () => {
 	});
 });
 
-test('falls back to legacy marker metadata when no sidecar exists', () => {
-	const metadata = {
-		resourcetype: '<collection />',
-		[DEAD_PROPERTY_KEY]: JSON.stringify(DISPLAYNAME_PROPERTY),
-		lock_records: JSON.stringify([LOCK_DETAIL_SAMPLE]),
-	};
-
-	const legacy = readLegacyDirectoryMarker(metadata);
-	assert.ok(legacy);
-
-	const resolved = coalesceDirectoryMetadata(undefined, legacy);
-	assert.deepStrictEqual(resolved, {
-		kind: 'directory',
-		props: legacy.props,
-		locks: legacy.locks,
+for (const withSidecar of [false, true]) {
+	test(`resolveResource reads directory properties and locks from ${withSidecar ? 'the sidecar' : 'the legacy marker'}`, async () => {
+		const customMetadata = {
+			resourcetype: '<collection />',
+			project: 'kept',
+			[DEAD_PROPERTY_KEY]: JSON.stringify(DISPLAYNAME_PROPERTY),
+			lock_records: JSON.stringify([LOCK_DETAIL_SAMPLE]),
+		};
+		const marker = createObject('docs', { customMetadata: { ...customMetadata } });
+		const objects = [marker];
+		if (withSidecar) {
+			const bodyText = serializeDirectorySidecar({
+				kind: 'directory',
+				props: { [CUSTOM_DEAD_PROPERTY_KEY]: CUSTOM_DEAD_PROPERTY },
+				locks: [],
+			});
+			objects.push(createObject('.__sidecar__/docs.json', { bodyText }));
+		}
+		const resolved = await resolveResource(createListingBucket(objects), 'docs');
+		assert.equal(resolved.isCollection, true);
+		assert.deepEqual(
+			resolved.object.customMetadata,
+			withSidecar
+				? {
+						resourcetype: '<collection />',
+						project: 'kept',
+						[CUSTOM_DEAD_PROPERTY_KEY]: JSON.stringify(CUSTOM_DEAD_PROPERTY),
+					}
+				: customMetadata,
+		);
+		assert.deepEqual(marker.customMetadata, customMetadata);
 	});
-});
-
-test('prefers sidecar metadata when sidecar and legacy marker both exist', () => {
-	const sidecar = {
-		kind: 'directory',
-		props: SIDE_CAR_PROPS,
-		locks: [],
-	};
-	const legacy = {
-		props: SIDE_CAR_PROPS,
-		locks: [LOCK_DETAIL_SAMPLE],
-	};
-
-	const resolved = coalesceDirectoryMetadata(sidecar, legacy);
-	assert.deepStrictEqual(resolved, sidecar);
-});
-
-test('migration plan creates a sidecar when only the legacy marker exists', () => {
-	const legacy = {
-		props: SIDE_CAR_PROPS,
-		locks: [LOCK_DETAIL_SAMPLE],
-	};
-
-	assert.deepStrictEqual(getLegacyDirectoryMigrationPlan(undefined, legacy), {
-		action: 'write-sidecar',
-		sidecar: {
-			kind: 'directory',
-			props: SIDE_CAR_PROPS,
-			locks: [LOCK_DETAIL_SAMPLE],
-		},
-	});
-});
-
-test('migration plan deletes the legacy marker when an equivalent sidecar already exists', () => {
-	const legacy = {
-		props: SIDE_CAR_PROPS,
-		locks: [LOCK_DETAIL_SAMPLE],
-	};
-	const existingSidecar = {
-		kind: 'directory',
-		props: SIDE_CAR_PROPS,
-		locks: [LOCK_DETAIL_SAMPLE],
-	};
-
-	assert.deepStrictEqual(getLegacyDirectoryMigrationPlan(existingSidecar, legacy), {
-		action: 'delete-legacy-marker',
-	});
-});
-
-test('migration plan reports a conflict when the existing sidecar differs from legacy metadata', () => {
-	const legacy = {
-		props: SIDE_CAR_PROPS,
-		locks: [LOCK_DETAIL_SAMPLE],
-	};
-	const existingSidecar = {
-		kind: 'directory',
-		props: { [DEAD_PROPERTY_KEY]: UPDATED_DISPLAYNAME_PROPERTY },
-		locks: [LOCK_DETAIL_SAMPLE],
-	};
-
-	assert.deepStrictEqual(getLegacyDirectoryMigrationPlan(existingSidecar, legacy), {
-		action: 'conflict',
-	});
-});
+}
 
 test('migration script treats missing legacy lock expiresAt as matching an existing sidecar', () => {
 	const metadata = {
@@ -327,11 +279,13 @@ const CUSTOM_RESERVED_ROOT_URL = 'http://example.com/.__meta__';
 const VALID_DESTINATION_URL = 'http://example.com/not-reserved';
 const BAD_REQUEST_BODY = 'Bad Request';
 
+let objectVersion = 0;
 function createObject(key, options = {}) {
 	const etag = options.etag ?? 'etag';
 	return {
 		key,
-		size: options.size ?? 1,
+		version: String(++objectVersion),
+		size: options.size ?? new TextEncoder().encode(options.bodyText ?? '').byteLength,
 		etag,
 		httpEtag: options.httpEtag ?? `"${etag}"`,
 		uploaded: options.uploaded ?? new Date('2024-01-01T00:00:00.000Z'),
@@ -432,6 +386,7 @@ function createTrackingBucket(objects = []) {
 			const bodyText = object.bodyText ?? '';
 			return {
 				body: new TextEncoder().encode(bodyText),
+				version: object.version,
 				text: async () => bodyText,
 				httpMetadata: object.httpMetadata ?? {},
 				customMetadata: object.customMetadata ?? {},
@@ -773,6 +728,86 @@ test('GET resolves implicit directories from child prefixes', async () => {
 	assert.match(body, /readme\.txt/);
 });
 
+test('GET listing reads only sidecars needed to decide membership, not metadata for known paths', async () => {
+	const bucket = createListingBucket([
+		createObject('docs/report'),
+		createObject('docs/sub/child'),
+		createObject('.__sidecar__/docs/report.json', { bodyText: '{"kind":"directory"}' }),
+		createObject('.__sidecar__/docs/sub.json', { bodyText: '{"kind":"directory"}' }),
+		createObject('.__sidecar__/docs/empty.json', { bodyText: '{"kind":"directory"}' }),
+		createObject('.__sidecar__/docs/orphan.json', { bodyText: '{"kind":"file"}' }),
+	]);
+	const reads = [];
+	const get = bucket.get;
+	bucket.get = (key) => {
+		reads.push(key);
+		return get(key);
+	};
+	const response = await handleGet(new Request('http://example.com/docs/'), bucket);
+	assert.equal(response.status, 200);
+	const html = await response.text();
+	assert.match(html, /href="\/docs\/report"/);
+	assert.match(html, /href="\/docs\/sub\/"/);
+	assert.match(html, /href="\/docs\/empty\/"/);
+	assert.doesNotMatch(html, /orphan/);
+	assert.deepEqual(reads.sort(), [
+		'.__sidecar__/docs.json',
+		'.__sidecar__/docs/empty.json',
+		'.__sidecar__/docs/orphan.json',
+	]);
+});
+
+test('directory reads use listing evidence for implicit paths without probing the same prefixes first', async () => {
+	for (const depth of [undefined, '1', 'infinity']) {
+		for (const key of [
+			'docs/sub/file',
+			'.meta/docs/empty.json',
+			'.meta/docs/orphan.json',
+			'.meta/docs/.move-pending',
+		]) {
+			const bucket = createListingBucket([
+				createObject(key, { bodyText: key.includes('orphan') ? '{"kind":"file"}' : '{"kind":"directory"}' }),
+			]);
+			const scans = [];
+			const list = bucket.list;
+			bucket.list = (options) => {
+				scans.push(options.prefix);
+				return list(options);
+			};
+			const request = new Request(
+				'http://example.com/docs/',
+				depth ? { method: 'PROPFIND', headers: { Depth: depth } } : {},
+			);
+			const response = await (depth ? handlePropfind : handleGet)(request, bucket, { sidecarPrefix: '.meta' });
+			assert.equal(response.status, key.endsWith('.move-pending') ? 404 : depth ? 207 : 200);
+			const body = await response.text();
+			assert.doesNotMatch(body, /orphan|move-pending/);
+			if (key.includes('empty')) assert.match(body, /\/docs\/empty\//);
+			assert.deepEqual(scans, ['docs/', '.meta/docs/']);
+		}
+	}
+});
+
+test('a shallow prefix leading only to internal storage does not establish a collection', async () => {
+	const config = { sidecarPrefix: '.private/meta/tree' };
+	for (const depth of [undefined, '1', 'infinity']) {
+		for (const visible of [false, true]) {
+			const objects = [createObject('.private/meta/tree/other.json')];
+			if (visible) objects.push(createObject('.private/meta/report'));
+			const bucket = createListingBucket(objects);
+			const request = new Request(
+				'http://example.com/.private/',
+				depth ? { method: 'PROPFIND', headers: { Depth: depth } } : {},
+			);
+			const response = await (depth ? handlePropfind : handleGet)(request, bucket, config);
+			assert.equal(response.status, visible ? (depth ? 207 : 200) : 404);
+			const text = await response.text();
+			if (visible) assert.match(text, /\/\.private\/meta\//);
+			assert.doesNotMatch(text, /tree|other\.json/);
+		}
+	}
+});
+
 test('GET preserves directory listing behavior when the URL has a query string', async () => {
 	const bucket = createListingBucket([createObject('docs/readme.txt')]);
 	const response = await handleGet(new Request('http://example.com/docs/?v=1', { method: 'GET' }), bucket);
@@ -831,6 +866,163 @@ test('GET root listing includes sidecar-backed empty directories and hides inter
 	const body = await response.text();
 	assert.match(body, /href="\/empty\/"/);
 	assert.equal(body.includes('.__sidecar__'), false);
+});
+
+test('root listings retain the parent of an empty directory after deleting its last ordinary file', async () => {
+	const bucket = createTrackingBucket([createObject('p/file')]);
+	const mkcol = await handleMkcol(new Request('http://example.com/p/empty/', { method: 'MKCOL' }), bucket);
+	assert.equal(mkcol.status, 201);
+	const deleted = await handleDelete(new Request('http://example.com/p/file', { method: 'DELETE' }), bucket);
+	assert.equal(deleted.status, 204);
+	assert.match(await (await handleGet(new Request('http://example.com/p/'), bucket)).text(), /href="\/p\/empty\/"/);
+
+	const html = await handleGet(new Request('http://example.com/'), bucket);
+	assert.equal(html.status, 200);
+	assert.match(await html.text(), /href="\/p\/"/);
+	for (const depth of ['1', 'infinity']) {
+		const response = await handlePropfind(
+			new Request('http://example.com/', { method: 'PROPFIND', headers: { Depth: depth } }),
+			bucket,
+		);
+		assert.equal(response.status, 207);
+		assert.deepEqual(
+			Array.from((await response.text()).matchAll(/<href>(.*?)<\/href>/g), (match) => match[1]),
+			depth === '1' ? ['/', '/p/'] : ['/', '/p/', '/p/empty/'],
+		);
+	}
+});
+
+test('only a valid, unshadowed directory establishes missing ancestors in listings', async () => {
+	const config = { sidecarPrefix: '.private/meta' };
+	const directory = '{"kind":"directory"}';
+	const sidecar = (path, bodyText = directory) => createObject(`${config.sidecarPrefix}/${path}.json`, { bodyText });
+	const bucket = createListingBucket([
+		createObject('.private/meta/pending/.move-pending'),
+		createObject('.private/meta/replay/.file-removed'),
+		sidecar('.private/meta/internal'),
+		sidecar('orphan', '{"kind":"file"}'),
+		sidecar('missing/file', '{"kind":"file"}'),
+		sidecar('bad/data', '{'),
+		sidecar('empty/data', ''),
+		sidecar('invalid/no-kind', '{}'),
+		sidecar('dots/../child'),
+		sidecar('slashes//child'),
+		sidecar('backslash/bad\\child'),
+		sidecar('visible/deep/empty'),
+		sidecar('visible/deep/second'),
+		createObject('file'),
+		createObject('folder/file'),
+		sidecar('file/hidden/child'),
+		sidecar('folder/file/hidden/child'),
+	]);
+	const get = bucket.get;
+	bucket.get = (key) => {
+		assert.doesNotMatch(key, /\/hidden\//);
+		return get(key);
+	};
+	const html = await handleGet(new Request('http://example.com/'), bucket, config);
+	assert.deepEqual(Array.from((await html.text()).matchAll(/href="(\/[^" ]+)"/g), (match) => match[1]).sort(), [
+		'/file',
+		'/folder/',
+		'/visible/',
+	]);
+	for (const depth of ['1', 'infinity']) {
+		const response = await handlePropfind(
+			new Request('http://example.com/', { method: 'PROPFIND', headers: { Depth: depth } }),
+			bucket,
+			config,
+		);
+		assert.equal(response.status, 207);
+		const expected = ['/', '/file', '/folder/', '/visible/'];
+		if (depth === 'infinity')
+			expected.push('/folder/file', '/visible/deep/', '/visible/deep/empty/', '/visible/deep/second/');
+		assert.deepEqual(
+			Array.from((await response.text()).matchAll(/<href>(.*?)<\/href>/g), (match) => match[1]).sort(),
+			expected.sort(),
+		);
+	}
+});
+
+test('shallow listings probe unknown sidecar subtrees together and skip ordinary subtrees', async () => {
+	const directory = '{"kind":"directory"}';
+	const known = Array.from({ length: 40 }, (_, i) => `dir-${i}`);
+	const legacy = Array.from({ length: 7 }, (_, i) => `legacy-${i}`);
+	for (const count of [0, 32]) {
+		const bucket = createListingBucket([
+			...known.map((key) => createObject(`${key}/file`)),
+			...legacy.map((key) => createObject(getDirectorySidecarKey(key), { bodyText: directory })),
+			...[...known, ...legacy].map((key) =>
+				createObject(getDirectorySidecarKey(`${key}/child`), { bodyText: directory }),
+			),
+			...Array.from({ length: count }, (_, i) =>
+				createObject(getDirectorySidecarKey(`parent-${i}/nested/empty`), {
+					customMetadata: { [SIDECAR_INLINE_METADATA_KEY]: directory },
+				}),
+			),
+		]);
+		const list = bucket.list;
+		const scans = [];
+		bucket.list = (options) => {
+			scans.push(options.prefix);
+			return list(options);
+		};
+		const get = bucket.get;
+		const reads = [];
+		bucket.get = (key) => {
+			reads.push(key);
+			return get(key);
+		};
+		const response = await handleGet(new Request('http://example.com/'), bucket);
+		assert.equal(response.status, 200);
+		assert.equal((await response.text()).match(/href="\//g).length, known.length + legacy.length + count);
+		assert.deepEqual(
+			reads,
+			legacy.map((key) => getDirectorySidecarKey(key)),
+		);
+		assert.deepEqual(scans, count ? ['', '.__sidecar__/', '.__sidecar__/'] : ['', '.__sidecar__/']);
+	}
+});
+
+test('shallow listings follow paginated prefixes and stop on the first confirmed directory page', async () => {
+	const prefix = '.meta/scope/';
+	const child = `${prefix}p/`;
+	const orphan = createObject(`${child}file.json`, { bodyText: '{"kind":"file"}' });
+	const leaf = createObject(`${child}nested/empty.json`, { bodyText: '{"kind":"directory"}' });
+	const bucket = createListingBucket([orphan, leaf]);
+	const scans = [];
+	bucket.list = async (options) => {
+		scans.push([options.prefix, options.cursor]);
+		if (options.prefix === 'scope/') return { objects: [], truncated: false };
+		if (options.prefix === prefix) {
+			assert.equal(options.delimiter, '/');
+			return options.cursor
+				? { objects: [], delimitedPrefixes: [child], truncated: false }
+				: { objects: [createObject(`${prefix}.move-pending`)], truncated: true, cursor: 'child' };
+		}
+		assert.equal(options.prefix, child);
+		assert.equal(options.delimiter, undefined);
+		assert.notEqual(options.cursor, 'past-proof');
+		return options.cursor
+			? { objects: [leaf], truncated: true, cursor: 'past-proof' }
+			: { objects: [orphan], truncated: true, cursor: 'leaf' };
+	};
+	const response = await handlePropfind(
+		new Request('http://example.com/scope/', { method: 'PROPFIND', headers: { Depth: '1' } }),
+		bucket,
+		{ sidecarPrefix: '.meta' },
+	);
+	assert.equal(response.status, 207);
+	assert.deepEqual(
+		Array.from((await response.text()).matchAll(/<href>(.*?)<\/href>/g), (match) => match[1]),
+		['/scope/', '/scope/p/'],
+	);
+	assert.deepEqual(scans, [
+		['scope/', undefined],
+		[prefix, undefined],
+		[prefix, 'child'],
+		[child, undefined],
+		[child, 'leaf'],
+	]);
 });
 
 test('PROPFIND depth=1 includes implicit directories from child prefixes', async () => {
@@ -892,6 +1084,194 @@ test('PROPFIND returns quoted getetag values that match file response headers', 
 	assert.equal(response.status, 207);
 	const body = await response.text();
 	assert.match(body, /<getetag>&quot;etag&quot;<\/getetag>/);
+});
+
+test('PROPFIND uses object fields without reading file sidecars, but still resolves virtual directories and locks', async () => {
+	const bucket = createListingBucket([
+		createObject('report', { etag: 'current', size: 42 }),
+		createObject('.__sidecar__/report.json', {
+			bodyText: JSON.stringify({ kind: 'file', locks: [{ ...LOCK_DETAIL_SAMPLE, token: 'report-lock' }] }),
+		}),
+		createObject('.__sidecar__/empty.json', { bodyText: '{"kind":"directory"}' }),
+		createObject('.__sidecar__/missing.json', { bodyText: '{"kind":"file"}' }),
+	]);
+	const get = bucket.get;
+	let fileReads = 0;
+	bucket.get = (key) => {
+		if (key === '.__sidecar__/report.json') fileReads++;
+		return get(key);
+	};
+	async function query(path, depth, properties) {
+		const request = new Request(`http://example.com/${path}`, {
+			method: 'PROPFIND',
+			headers: { Depth: depth },
+			body: `<propfind xmlns="DAV:"><prop>${properties}</prop></propfind>`,
+		});
+		const response = await handlePropfind(request, bucket);
+		assert.equal(response.status, 207);
+		return response.text();
+	}
+	for (const depth of ['0', '1', 'infinity']) {
+		const xml = await query(depth === '0' ? 'report' : '', depth, '<getetag/><getcontentlength/><resourcetype/>');
+		assert.match(xml, /<getetag>&quot;current&quot;<\/getetag>/);
+		assert.match(xml, /<getcontentlength>42<\/getcontentlength>/);
+		if (depth !== '0') assert.match(xml, /<href>\/empty\/<\/href>/);
+		assert.doesNotMatch(xml, /\/missing/);
+	}
+	assert.equal(fileReads, 0);
+	assert.match(await query('', '1', '<getetag/><lockdiscovery/>'), /report-lock/);
+	assert.equal(fileReads, 1);
+});
+
+test('PROPFIND discovers applicable local and inherited locks even through a shadowed collection', async (t) => {
+	const now = Date.now();
+	t.mock.method(Date, 'now', () => now);
+	const parent = {
+		...LOCK_DETAIL_SAMPLE,
+		scope: 'shared',
+		token: 'parent',
+		timeout: 'Infinite',
+		expiresAt: now + 42000,
+	};
+	const bucket = createListingBucket([
+		createObject('a b', { customMetadata: { lock_records: JSON.stringify([{ ...parent, token: 'shadow' }]) } }),
+		createObject('.__sidecar__/a b.json', {
+			bodyText: JSON.stringify({
+				kind: 'directory',
+				locks: [parent, { ...parent, token: 'shallow', depth: '0' }, { ...parent, token: 'expired', expiresAt: now }],
+			}),
+		}),
+		createObject('a b/implicit/file', {
+			customMetadata: { lock_records: JSON.stringify([{ ...parent, token: 'local', depth: '0' }]) },
+		}),
+	]);
+	for (const query of ['<prop><lockdiscovery/></prop>', '<allprop/>']) {
+		const response = await handlePropfind(
+			new Request('http://example.com/a%20b/implicit/file', {
+				method: 'PROPFIND',
+				headers: { Depth: '0' },
+				body: `<propfind xmlns="DAV:">${query}</propfind>`,
+			}),
+			bucket,
+		);
+		assert.equal(response.status, 207);
+		const xml = await response.text();
+		assert.equal(xml.match(/<activelock>/g)?.length, 2);
+		assert.match(xml, /<depth>infinity<\/depth>.*Second-42.*urn:uuid:parent.*<lockroot><href>\/a%20b\/<\/href>/);
+		assert.match(xml, /<depth>0<\/depth>.*urn:uuid:local.*<lockroot><href>\/a%20b\/implicit\/file<\/href>/);
+		assert.doesNotMatch(xml, /shadow|shallow|expired|Infinite/);
+	}
+});
+
+test('PROPFIND inherits root and nested locks from the listing without per-entry lookups', async () => {
+	const deep = { ...LOCK_DETAIL_SAMPLE, scope: 'shared', token: 'deep' };
+	const room = JSON.stringify({ kind: 'directory', locks: [deep, { ...deep, token: 'shallow', depth: '0' }] });
+	const bucket = createTrackingBucket([
+		createObject('docs/other'),
+		createObject('docs/room/inner/file'),
+		createObject('docs/room/inner/file-b'),
+		createObject('.__sidecar__/docs/room.json', {
+			bodyText: room,
+			customMetadata: { [SIDECAR_INLINE_METADATA_KEY]: room },
+		}),
+	]);
+	const lock = await handleLock(
+		new Request('http://example.com/', {
+			method: 'LOCK',
+			headers: { Depth: 'infinity' },
+			body: '<lockinfo xmlns="DAV:"><lockscope><shared/></lockscope><locktype><write/></locktype></lockinfo>',
+		}),
+		bucket,
+	);
+	assert.equal(lock.status, 201);
+	const reads = [];
+	for (const op of ['head', 'get']) {
+		const read = bucket[op];
+		bucket[op] = (key) => {
+			reads.push(key);
+			return read(key);
+		};
+	}
+	async function query(path, depth, mode) {
+		reads.length = 0;
+		const response = await handlePropfind(
+			new Request(`http://example.com/${path}`, {
+				method: 'PROPFIND',
+				headers: { Depth: depth },
+				body: `<propfind xmlns="DAV:">${mode}</propfind>`,
+			}),
+			bucket,
+		);
+		assert.equal(response.status, 207);
+		return response.text();
+	}
+	const xml = await query('', 'infinity', '<allprop/>');
+	assert.equal(xml.match(/<lockroot><href>\/<\/href>/g)?.length, 7);
+	assert.equal(xml.match(/urn:uuid:deep/g)?.length, 4);
+	assert.equal(xml.match(/urn:uuid:shallow/g)?.length, 1);
+	assert.equal(xml.match(/<lockroot><href>\/docs\/room\/<\/href>/g)?.length, 5);
+	assert.deepEqual(reads, []);
+	const children = await query('docs/', '1', '<prop><lockdiscovery/></prop>');
+	assert.equal(children.match(/<lockroot><href>\/<\/href>/g)?.length, 3);
+	assert.deepEqual(reads, ['docs', '.__sidecar__/docs.json', '.__sidecar__/.json']);
+	for (const mode of [
+		'<prop><getetag/><getlastmodified/><getcontentlength/><resourcetype/></prop>',
+		'<propname/>',
+		'<prop><displayname/><lockdiscovery xmlns="urn:other"/></prop>',
+	]) {
+		assert.doesNotMatch(await query('docs/', 'infinity', mode), /<activelock>/);
+		assert.deepEqual(reads, ['docs', '.__sidecar__/docs.json']);
+	}
+});
+
+test('PROPFIND resolves only named properties, keeping namespaces and missing properties separate', async () => {
+	const file = createObject('file.txt', {
+		customMetadata: { [CUSTOM_DEAD_PROPERTY_KEY]: JSON.stringify(CUSTOM_DEAD_PROPERTY) },
+	});
+	let timestampReads = 0;
+	file.uploaded.toISOString = () => {
+		timestampReads++;
+		return '2024-01-01T00:00:00.000Z';
+	};
+	const response = await handlePropfind(
+		new Request('http://example.com/file.txt', {
+			method: 'PROPFIND',
+			headers: { Depth: '0' },
+			body: '<propfind xmlns="DAV:" xmlns:x="urn:example"><prop><getetag/><x:custom/><x:getetag/><missing/></prop></propfind>',
+		}),
+		createListingBucket([file]),
+	);
+	assert.equal(response.status, 207);
+	const xml = await response.text();
+	assert.match(xml, /<getetag>&quot;etag&quot;<\/getetag>[\s\S]+LegacyCustom[\s\S]+200 OK/);
+	assert.match(xml, /200 OK[\s\S]+getetag[\s\S]+missing[\s\S]+404 Not Found/);
+	assert.doesNotMatch(xml, /creationdate|lockdiscovery/);
+	assert.equal(timestampReads, 0);
+});
+
+test('PROPFIND propname lists available properties without formatting timestamps or returning values', async () => {
+	const file = createObject('file.txt', {
+		customMetadata: { [CUSTOM_DEAD_PROPERTY_KEY]: JSON.stringify(CUSTOM_DEAD_PROPERTY) },
+	});
+	let timestampReads = 0;
+	file.uploaded.toUTCString = () => {
+		timestampReads++;
+		return 'Mon, 01 Jan 2024 00:00:00 GMT';
+	};
+	const response = await handlePropfind(
+		new Request('http://example.com/file.txt', {
+			method: 'PROPFIND',
+			body: '<propfind xmlns="DAV:"><propname/></propfind>',
+		}),
+		createListingBucket([file]),
+	);
+	assert.equal(response.status, 207);
+	const xml = await response.text();
+	assert.match(xml, /<getlastmodified><\/getlastmodified>/);
+	assert.match(xml, /<lockdiscovery><\/lockdiscovery>/);
+	assert.match(xml, /custom/);
+	assert.doesNotMatch(xml, /getcontentlanguage|getcontenttype|LegacyCustom|&quot;etag/);
+	assert.equal(timestampReads, 0);
 });
 
 test('PROPFIND returns ISO 8601 creationdate for file resources', async () => {
@@ -1058,6 +1438,7 @@ test('PROPFIND ignores malformed dead property metadata on file resources', asyn
 test('PROPPATCH writes directory props to sidecar and scrubs legacy metadata', async () => {
 	const legacyMetadata = {
 		resourcetype: '<collection />',
+		project: 'keep',
 		[DEAD_PROPERTY_KEY]: JSON.stringify(DISPLAYNAME_PROPERTY),
 		lock_records: JSON.stringify([LOCK_DETAIL_SAMPLE]),
 	};
@@ -1083,9 +1464,7 @@ test('PROPPATCH writes directory props to sidecar and scrubs legacy metadata', a
 	});
 	const updatedObject = bucket.objects.get('docs');
 	assert.ok(updatedObject);
-	assert.equal(updatedObject.customMetadata[DEAD_PROPERTY_KEY], undefined);
-	assert.equal(updatedObject.customMetadata.lock_records, undefined);
-	assert.equal(updatedObject.customMetadata.resourcetype, '<collection />');
+	assert.deepEqual(updatedObject.customMetadata, { resourcetype: '<collection />', project: 'keep' });
 });
 
 test('PROPPATCH accepts sidecar-only directory without trailing slash', async () => {
@@ -1128,7 +1507,7 @@ test('PROPPATCH lazily creates sidecar for implicit directory', async () => {
 	assert.equal(bucket.objects.has('docs'), false);
 });
 
-test('PROPPATCH ignores stale sidecar for file paths', async () => {
+test('file PROPPATCH preserves a same-name directory and its properties', async () => {
 	const sidecarPayload = serializeDirectorySidecar({ kind: 'directory', props: SIDE_CAR_PROPS });
 	const bucket = createTrackingBucket([
 		createObject('file.txt', { bodyText: 'hello' }),
@@ -1142,22 +1521,10 @@ test('PROPPATCH ignores stale sidecar for file paths', async () => {
 
 	const response = await handleProppatch(request, bucket);
 
-	assert.equal(response.status, 207);
-	const updatedObject = bucket.objects.get('file.txt');
-	assert.ok(updatedObject);
-	assert.equal(updatedObject.customMetadata[DEAD_PROPERTY_KEY], undefined);
-	assert.equal(response.headers.get('ETag'), '"etag"');
-	assert.equal(response.headers.get('Last-Modified'), 'Mon, 01 Jan 2024 00:00:00 GMT');
-	const sidecar = bucket.objects.get('.__sidecar__/file.txt.json');
-	assert.ok(sidecar);
-	const parsed = parseResourceSidecar(sidecar.bodyText);
-	assert.ok(parsed);
-	assert.equal(parsed.kind, 'file');
-	assert.deepStrictEqual(parsed.props, { [DEAD_PROPERTY_KEY]: UPDATED_DISPLAYNAME_PROPERTY });
-	assert.equal(
-		bucket.operations.put.some((entry) => entry.key === '.__sidecar__/file.txt.json'),
-		true,
-	);
+	assert.equal(response.status, 409);
+	assert.deepEqual(bucket.operations, { put: [], delete: [] });
+	assert.equal(bucket.objects.get('.__sidecar__/file.txt.json').bodyText, sidecarPayload);
+	assert.equal(bucket.objects.get('file.txt').bodyText, 'hello');
 });
 
 test('PROPPATCH does not fall back to legacy when sidecar payload is malformed', async () => {
@@ -1274,6 +1641,114 @@ test('DELETE removes implicit directory descendants', async () => {
 
 	assert.equal(response.status, 204);
 	assert.ok(bucket.operations.delete.includes('docs/readme.txt'));
+});
+
+for (const method of ['MOVE', 'DELETE']) {
+	test(`${method} reuses the checked descendant keys of implicit directories under a custom prefix`, async () => {
+		for (const files of [[], [createObject('docs/file', { bodyText: 'content' })]]) {
+			const bucket = createTrackingBucket([
+				...files,
+				createObject('.meta/docs/empty.json', { bodyText: '{"kind":"directory"}' }),
+				createObject('.meta/docs/internal'),
+				createObject('docs-copy/keep'),
+			]);
+			const list = bucket.list;
+			const scans = [];
+			bucket.list = (options) => {
+				if (options.prefix?.endsWith('docs/')) scans.push(options.prefix);
+				return list(options);
+			};
+			const request = new Request('http://example.com/docs/', { method, headers: { Destination: '/moved/' } });
+			const handler = method === 'MOVE' ? handleMove : handleDelete;
+			const response = await handler(request, bucket, { sidecarPrefix: '.meta' });
+			assert.equal(response.status, method === 'MOVE' ? 201 : 204);
+			assert.ok(bucket.objects.has('docs-copy/keep') && bucket.objects.has('.meta/docs/internal'));
+			assert.ok(!bucket.objects.has('docs/file') && !bucket.objects.has('.meta/docs/empty.json'));
+			assert.equal(bucket.objects.has('.meta/moved/empty.json'), method === 'MOVE');
+			assert.deepEqual(scans, ['docs/', '.meta/docs/']);
+		}
+	});
+}
+
+test('recursive operations never count or transfer the internal tree beneath a multi-segment prefix', async () => {
+	const config = { sidecarPrefix: '.private/meta' };
+	for (const [method, handler] of [
+		['DELETE', handleDelete],
+		['MOVE', handleMove],
+		['COPY', handleCopy],
+	]) {
+		for (const visible of [false, true]) {
+			const internal = createObject('.private/meta/other.json', { bodyText: '{"kind":"directory"}' });
+			const reserved = [
+				internal,
+				createObject('.private/meta/.private/meta.json', { bodyText: '{"kind":"directory"}' }),
+				createObject('.private/meta/.private/meta/hidden.json', { bodyText: '{"kind":"directory"}' }),
+				createObject('.private/meta/.private/meta/.file-removed'),
+				createObject('.private/meta/.private/meta/.move-pending'),
+			];
+			const bucket = createTrackingBucket(visible ? [...reserved, createObject('.private/report')] : reserved);
+			assert.equal(!!(await resolveResource(bucket, '.private', config)), visible);
+			const request = new Request('http://example.com/.private/', { method, headers: { Destination: '/dest/' } });
+			const response = await handler(request, bucket, config);
+			assert.equal(response.status, visible ? (method === 'DELETE' ? 204 : 201) : 404, method);
+			const expected = reserved.map(({ key }) => key);
+			if (visible && method === 'COPY') expected.push('.private/report');
+			if (visible && method !== 'DELETE') expected.push('dest/report');
+			assert.deepEqual([...bucket.objects.keys()].sort(), expected.sort(), method);
+		}
+	}
+});
+
+test('recursive transfers reject descendants mapped into the reserved namespace before any write', async () => {
+	for (const [method, handler] of [
+		['MOVE', handleMove],
+		['COPY', handleCopy],
+	]) {
+		const bucket = createTrackingBucket([createObject('docs/meta/other.json'), createObject('docs/visible')]);
+		const request = new Request('http://example.com/docs/', { method, headers: { Destination: '/.private/' } });
+		const response = await handler(request, bucket, { sidecarPrefix: '.private/meta' });
+		assert.equal(response.status, 409);
+		assert.deepEqual(bucket.operations, { put: [], delete: [] });
+	}
+});
+
+test('DELETE checks locks past the first batch before deleting any objects and preserves private keys', async () => {
+	const config = { sidecarPrefix: '.private/meta' };
+	const bucket = createTrackingBucket([
+		...Array.from({ length: 1001 }, (_, index) => createObject(`.private/${index}`)),
+		createObject('.private/meta/other.json'),
+		createObject('.private/meta/.private/meta/hidden.json'),
+		createObject('.private/meta/.private/meta/.file-removed'),
+		createObject('.private/meta/.private/sub.json', {
+			bodyText: JSON.stringify({ kind: 'directory', locks: [LOCK_DETAIL_SAMPLE] }),
+		}),
+	]);
+	const list = bucket.list;
+	bucket.list = async (options) => {
+		const page = await list(options);
+		const objects = page.objects
+			.filter((object) => !options.cursor || object.key > options.cursor)
+			.sort((a, b) => (a.key < b.key ? -1 : 1));
+		return { objects: objects.slice(0, 1000), cursor: objects[999]?.key, truncated: objects.length > 1000 };
+	};
+	const remove = bucket.delete;
+	bucket.delete = (keys) => {
+		assert.ok([].concat(keys).length <= 1000);
+		return remove(keys);
+	};
+	const request = new Request('http://example.com/.private/', { method: 'DELETE' });
+	assert.equal((await handleDelete(request, bucket, config)).status, 423);
+	assert.deepEqual(bucket.operations.delete, []);
+	bucket.objects.delete('.private/meta/.private/sub.json');
+	assert.equal((await handleDelete(request, bucket, config)).status, 204);
+	assert.deepEqual(
+		[...bucket.objects.keys()],
+		[
+			'.private/meta/other.json',
+			'.private/meta/.private/meta/hidden.json',
+			'.private/meta/.private/meta/.file-removed',
+		],
+	);
 });
 
 test('DELETE rejects deleting the repository root', async () => {
@@ -1434,9 +1909,11 @@ test('COPY blocks when destination has both sidecar and legacy object lock', asy
 	assert.equal(response.status, 423);
 });
 
-test('MOVE deletes implicit destination before transfer and responds 204', async () => {
+test('MOVE replaces a matching file without deleting it and prunes only obsolete destination keys', async () => {
 	const bucket = createTrackingBucket([
 		createObject('dest/readme.txt', { bodyText: 'existing' }),
+		createObject('dest/obsolete.txt', { bodyText: 'old' }),
+		createObject('.__sidecar__/dest/old.json', { bodyText: serializeDirectorySidecar({ kind: 'directory' }) }),
 		createObject('source/readme.txt', { bodyText: 'new' }),
 	]);
 	const request = new Request('http://example.com/source/', {
@@ -1451,7 +1928,131 @@ test('MOVE deletes implicit destination before transfer and responds 204', async
 	assert.equal(response.status, 204);
 	assert.ok(bucket.objects.has('dest/readme.txt'));
 	assert.equal(bucket.objects.get('dest/readme.txt').bodyText, 'new');
-	assert.ok(bucket.operations.delete.includes('dest/readme.txt'));
+	assert.ok(!bucket.operations.delete.includes('dest/readme.txt'));
+	assert.deepEqual([...bucket.objects.keys()], ['dest/readme.txt']);
+});
+
+test('retrying MOVE after a failed second delete cannot replace 1000 files with the remaining empty collection', async () => {
+	const config = { sidecarPrefix: '.meta' };
+	const bucket = createTrackingBucket([
+		createObject('.meta/source.json', { bodyText: serializeDirectorySidecar({ kind: 'directory' }) }),
+		...Array.from({ length: 1000 }, (_, i) => createObject(`source/${i}`, { bodyText: `data-${i}` })),
+	]);
+	const move = (store, headers = {}) =>
+		handleMove(
+			new Request('http://example.com/source/', {
+				method: 'MOVE',
+				headers: { Destination: '/dest/', ...headers },
+			}),
+			store,
+			config,
+		);
+	const remove = bucket.delete;
+	bucket.delete = async (keys) => {
+		if ([].concat(keys).includes('.meta/source.json')) throw new Error('second delete failed');
+		await remove(keys);
+	};
+	await assert.rejects(move(bucket), /second delete failed/);
+	assert.ok(bucket.objects.has('.meta/source.json'));
+	assert.equal([...bucket.objects.keys()].filter((key) => key.startsWith('source/')).length, 0);
+	// Model a retry in another isolate: only the contents of R2 survive.
+	const retry = createTrackingBucket([...bucket.objects.values()]);
+	const list = retry.list;
+	const prefixes = [];
+	retry.list = async (options) => {
+		prefixes.push(options.prefix);
+		return list(options);
+	};
+	assert.equal((await move(retry, { Overwrite: 'F' })).status, 412);
+	assert.equal((await move(retry)).status, 409);
+	assert.ok(!prefixes.includes('dest/') && !prefixes.includes('.meta/dest/'), 'no target scan on blocked MOVE');
+	for (const depth of ['infinity', '0']) {
+		const copy = new Request('http://example.com/source/', {
+			method: 'COPY',
+			headers: { Destination: '/dest/', Depth: depth },
+		});
+		assert.equal((await handleCopy(copy, retry, config)).status, 409, `COPY Depth: ${depth}`);
+	}
+	assert.deepEqual(retry.operations, { put: [], delete: [] });
+	for (let i = 0; i < 1000; i++) assert.equal(retry.objects.get(`dest/${i}`)?.bodyText, `data-${i}`);
+});
+
+test('locked MOVE retries cannot overwrite the destination after partial source deletion', async () => {
+	const lock = { ...LOCK_DETAIL_SAMPLE, root: '/source/' };
+	const token = `(<urn:uuid:${lock.token}>)`;
+	const source = serializeDirectorySidecar({ kind: 'directory', locks: [lock] });
+	const bucket = createTrackingBucket([
+		createObject('.meta/source.json', { bodyText: source }),
+		...Array.from({ length: 1001 }, (_, i) => createObject(`source/${1000 + i}`, { bodyText: `data-${i}` })),
+	]);
+	const list = bucket.list;
+	bucket.list = async (options) => {
+		const page = await list(options);
+		if (page.objects.length <= 1000) return page;
+		return options.cursor === 'last'
+			? { objects: page.objects.slice(1000), truncated: false }
+			: { objects: page.objects.slice(0, 1000), truncated: true, cursor: 'last' };
+	};
+	const remove = bucket.delete;
+	bucket.delete = async (keys) => {
+		if ([].concat(keys).includes('.meta/source.json')) throw new Error('second delete failed');
+		await remove(keys);
+	};
+	const move = (store, headers) =>
+		handleMove(
+			new Request('http://example.com/source/', { method: 'MOVE', headers: { Destination: '/dest/', ...headers } }),
+			store,
+			{ sidecarPrefix: '.meta' },
+		);
+	await assert.rejects(move(bucket, { If: token }), /second delete failed/);
+	const remaining = [...bucket.objects.keys()].filter((key) => key.startsWith('source/'));
+	assert.deepEqual(remaining, ['source/2000']);
+
+	// The same lock now exists at both roots. Replaying the original If only authorizes the source.
+	const retry = createTrackingBucket([...bucket.objects.values()]);
+	const both = `</source/> ${token} </dest/> ${token}`;
+	for (const [headers, status] of [
+		[{}, 423],
+		[{ Overwrite: 'F' }, 423],
+		[{ If: token }, 423],
+		[{ If: token, Overwrite: 'F' }, 423],
+		[{ If: both }, 409],
+		[{ If: both, Overwrite: 'F' }, 412],
+	]) {
+		assert.equal((await move(retry, headers)).status, status, JSON.stringify(headers));
+	}
+	assert.deepEqual(retry.operations, { put: [], delete: [] });
+	assert.equal(retry.objects.get('.meta/source.json')?.bodyText, source);
+	assert.equal(retry.objects.get('source/2000')?.bodyText, 'data-1000');
+	const dest = parseDirectorySidecar(retry.objects.get('.meta/dest.json')?.bodyText);
+	assert.deepEqual(dest?.locks, [{ ...lock, root: '/dest/' }]);
+	const pending = JSON.parse(retry.objects.get('.meta/source/.move-pending')?.bodyText);
+	assert.deepEqual(pending, { destination: 'dest', count: 1002 });
+	for (let i = 0; i < 1001; i++) assert.equal(retry.objects.get(`dest/${1000 + i}`)?.bodyText, `data-${i}`);
+});
+
+test('multi-batch MOVE reuses the lock scan and leaves no source or cleanup metadata on success', async () => {
+	const bucket = createTrackingBucket([
+		createObject('.__sidecar__/source.json', { bodyText: serializeDirectorySidecar({ kind: 'directory' }) }),
+		...Array.from({ length: 1000 }, (_, i) => createObject(`source/${i}`, { bodyText: `data-${i}` })),
+	]);
+	const prefixes = [];
+	const list = bucket.list;
+	bucket.list = async (options) => {
+		prefixes.push(options.prefix);
+		return list(options);
+	};
+	const response = await handleMove(
+		new Request('http://example.com/source/', { method: 'MOVE', headers: { Destination: '/dest/' } }),
+		bucket,
+	);
+	assert.equal(response.status, 201);
+	assert.equal(bucket.objects.size, 1001);
+	assert.ok(bucket.objects.has('.__sidecar__/dest.json'));
+	for (let i = 0; i < 1000; i++) assert.equal(bucket.objects.get(`dest/${i}`)?.bodyText, `data-${i}`);
+	for (const prefix of ['source/', '.__sidecar__/source/']) {
+		assert.equal(prefixes.filter((value) => value === prefix).length, 1, prefix);
+	}
 });
 
 test('MOVE blocks when source sidecar lock is missing token', async () => {
@@ -1518,8 +2119,61 @@ test('UNLOCK removes mixed-state directory locks from object and sidecar', async
 	assert.equal(updatedObject.customMetadata.lock_records, undefined);
 });
 
+test('LOCK grants Infinite as a finite lease and PROPFIND reports the time left', async (t) => {
+	let now = Date.now();
+	t.mock.method(Date, 'now', () => now);
+	const bucket = createTrackingBucket([createObject('file')]);
+	const url = 'http://example.com/file';
+	const lock = await handleLock(
+		new Request(url, {
+			method: 'LOCK',
+			headers: { Timeout: 'Infinite' },
+			body: '<lockinfo xmlns="DAV:"><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>',
+		}),
+		bucket,
+	);
+	assert.equal(lock.status, 201);
+	assert.match(await lock.text(), /<timeout>Second-604800<\/timeout>/);
+	now += 2500;
+	const discovery = await handlePropfind(new Request(url, { method: 'PROPFIND' }), bucket);
+	assert.equal(discovery.status, 207);
+	assert.match(await discovery.text(), /<timeout>Second-604798<\/timeout>/);
+});
+
+test('LOCK refresh reports the actual root for legacy locks without lock_root', async () => {
+	for (const directory of [false, true]) {
+		const customMetadata = {
+			...(directory ? { resourcetype: '<collection />' } : {}),
+			lock_token: LOCK_DETAIL_SAMPLE.token,
+			lock_scope: 'exclusive',
+			lock_depth: directory ? 'infinity' : '0',
+			lock_expires_at: String(LOCK_DETAIL_SAMPLE.expiresAt),
+		};
+		const bucket = createTrackingBucket([
+			createObject('a b', { customMetadata }),
+			...(directory ? [createObject('a b/child')] : []),
+		]);
+		const request = new Request(`http://example.com/a%20b${directory ? '/child' : ''}`, {
+			method: 'LOCK',
+			headers: { If: `(<urn:uuid:${LOCK_DETAIL_SAMPLE.token}>)`, Timeout: 'Second-120' },
+		});
+		const response = await handleLock(request, bucket);
+		assert.equal(response.status, 200);
+		assert.equal(response.headers.get('Lock-Token'), `<urn:uuid:${LOCK_DETAIL_SAMPLE.token}>`);
+		const xml = await response.text();
+		const root = `/a%20b${directory ? '/' : ''}`;
+		assert.ok(xml.includes(`<lockroot><href>${root}</href></lockroot>`));
+		assert.ok(xml.includes(`<depth>${customMetadata.lock_depth}</depth>`));
+		const [stored] = JSON.parse(bucket.objects.get('.__sidecar__/a b.json').bodyText).locks;
+		assert.equal(stored.root, root);
+		assert.equal(stored.depth, customMetadata.lock_depth);
+	}
+});
+
 test('LOCK refresh works for sidecar-only directory lock', async () => {
-	const sidecarPayload = serializeDirectorySidecar({ kind: 'directory', locks: [LOCK_DETAIL_SAMPLE] });
+	const first = { ...LOCK_DETAIL_SAMPLE, scope: 'shared' };
+	const other = { ...first, token: 'other', depth: '0', owner: 'other owner' };
+	const sidecarPayload = serializeDirectorySidecar({ kind: 'directory', locks: [first, other] });
 	const bucket = createTrackingBucket([createObject('.__sidecar__/docs.json', { bodyText: sidecarPayload })]);
 	const request = new Request('http://example.com/docs/', {
 		method: 'LOCK',
@@ -1532,15 +2186,20 @@ test('LOCK refresh works for sidecar-only directory lock', async () => {
 	const response = await handleLock(request, bucket);
 
 	assert.equal(response.status, 200);
+	assert.equal((await response.text()).match(/<lockroot><href>\/docs\/<\/href><\/lockroot>/g)?.length, 2);
 	const updated = bucket.objects.get('.__sidecar__/docs.json');
 	assert.ok(updated);
 	const parsed = parseDirectorySidecar(updated.bodyText);
-	assert.ok(parsed?.locks?.some((lock) => lock.token === LOCK_DETAIL_SAMPLE.token));
+	assert.equal(parsed.locks[0].token, first.token);
+	assert.equal(parsed.locks[0].root, '/docs/');
+	assert.deepEqual(parsed.locks[1], other);
 });
 
 test('LOCK refresh migrates legacy directory lock to sidecar', async () => {
 	const legacyMetadata = {
 		resourcetype: '<collection />',
+		project: 'keep',
+		[DEAD_PROPERTY_KEY]: JSON.stringify(DISPLAYNAME_PROPERTY),
 		lock_records: JSON.stringify([LOCK_DETAIL_SAMPLE]),
 	};
 	const bucket = createTrackingBucket([createObject('docs', { customMetadata: legacyMetadata })]);
@@ -1561,9 +2220,30 @@ test('LOCK refresh migrates legacy directory lock to sidecar', async () => {
 	const refreshedSidecar = parsed?.locks?.find((lock) => lock.token === LOCK_DETAIL_SAMPLE.token);
 	assert.ok(refreshedSidecar);
 	assert.equal(refreshedSidecar.timeout, 'Second-120');
+	assert.deepEqual(parsed.props, SIDE_CAR_PROPS);
 	const updatedObject = bucket.objects.get('docs');
 	assert.ok(updatedObject);
-	assert.equal(updatedObject.customMetadata.lock_records, undefined);
+	assert.deepEqual(updatedObject.customMetadata, { resourcetype: '<collection />', project: 'keep' });
+});
+
+test('LOCK refresh through a child migrates legacy metadata at the ancestor, not the request path', async () => {
+	const lock = { ...LOCK_DETAIL_SAMPLE, root: '/docs/' };
+	const bucket = createTrackingBucket([
+		createObject('docs', { customMetadata: { resourcetype: '<collection />', lock_records: JSON.stringify([lock]) } }),
+		createObject('docs/file.txt', { bodyText: 'unchanged' }),
+	]);
+	const response = await dispatchHandler(
+		new Request('http://example.com/docs/file.txt', {
+			method: 'LOCK',
+			headers: { If: `(<urn:uuid:${lock.token}>)`, Timeout: 'Second-120' },
+		}),
+		bucket,
+	);
+	assert.equal(response.status, 200);
+	assert.equal(bucket.objects.has('.__sidecar__/docs/file.txt.json'), false);
+	const parent = parseDirectorySidecar(bucket.objects.get('.__sidecar__/docs.json')?.bodyText);
+	assert.equal(parent?.locks?.[0].timeout, 'Second-120');
+	assert.equal(bucket.objects.get('docs/file.txt').bodyText, 'unchanged');
 });
 
 test('LOCK refresh updates mixed-state sidecar locks', async () => {
@@ -1612,6 +2292,7 @@ test('LOCK refresh through a child resource returns the ancestor collection lock
 		method: 'LOCK',
 		headers: {
 			If: `(<urn:uuid:${collectionLock.token}>)`,
+			Depth: '0',
 			Timeout: 'Second-120',
 		},
 	});
@@ -1628,6 +2309,7 @@ test('LOCK refresh through a child resource returns the ancestor collection lock
 	const refreshedLock = parsed?.locks?.find((lock) => lock.token === collectionLock.token);
 	assert.ok(refreshedLock);
 	assert.equal(refreshedLock.timeout, 'Second-120');
+	assert.equal(refreshedLock.depth, 'infinity');
 });
 
 test('DELETE rejects unsupported complex If headers for lock evaluation', async () => {
@@ -1668,7 +2350,7 @@ test('DELETE accepts tagged If headers that carry the active lock token', async 
 	);
 
 	assert.equal(response.status, 204);
-	assert.deepStrictEqual(bucket.operations.delete, ['file.txt', '.__sidecar__/file.txt.json']);
+	assert.deepStrictEqual(bucket.operations.delete, ['file.txt']);
 });
 
 test('DELETE accepts tagged If headers for an ancestor collection lock', async () => {
@@ -1691,7 +2373,7 @@ test('DELETE accepts tagged If headers for an ancestor collection lock', async (
 	);
 
 	assert.equal(response.status, 204);
-	assert.deepStrictEqual(bucket.operations.delete, ['docs/file.txt', '.__sidecar__/docs/file.txt.json']);
+	assert.deepStrictEqual(bucket.operations.delete, ['docs/file.txt']);
 });
 
 test('DELETE rejects tagged If headers for a different resource path', async () => {
@@ -1736,7 +2418,7 @@ test('DELETE accepts If headers that combine a lock token and a matching ETag', 
 	);
 
 	assert.equal(response.status, 204);
-	assert.deepStrictEqual(bucket.operations.delete, ['file.txt', '.__sidecar__/file.txt.json']);
+	assert.deepStrictEqual(bucket.operations.delete, ['file.txt']);
 });
 
 test('LOCK creates sidecar lock on explicit sidecar-only directory', async () => {
@@ -1856,7 +2538,7 @@ test('LOCK refresh ignores legacy lock when sidecar has different token', async 
 	assert.ok(objectLocks.some((lock) => lock.token === LOCK_DETAIL_SAMPLE.token));
 });
 
-test('LOCK ignores stale sidecar for file paths', async () => {
+test('file LOCK cannot replace a same-name directory or its lock', async () => {
 	const sidecarPayload = serializeDirectorySidecar({ kind: 'directory', locks: [LOCK_DETAIL_SAMPLE] });
 	const bucket = createTrackingBucket([
 		createObject('file.txt', { bodyText: 'hello' }),
@@ -1872,24 +2554,10 @@ test('LOCK ignores stale sidecar for file paths', async () => {
 
 	const response = await handleLock(request, bucket);
 
-	assert.equal(response.status, 201);
-	const updatedObject = bucket.objects.get('file.txt');
-	assert.ok(updatedObject);
-	assert.equal(updatedObject.customMetadata.lock_records, undefined);
-	const sidecar = bucket.objects.get('.__sidecar__/file.txt.json');
-	assert.ok(sidecar);
-	const parsed = parseResourceSidecar(sidecar.bodyText);
-	assert.ok(parsed);
-	assert.equal(parsed.kind, 'file');
-	assert.ok(parsed.locks?.length);
-	assert.equal(
-		parsed.locks.some((lock) => lock.token === LOCK_DETAIL_SAMPLE.token),
-		false,
-	);
-	assert.equal(
-		bucket.operations.put.some((entry) => entry.key === '.__sidecar__/file.txt.json'),
-		true,
-	);
+	assert.equal(response.status, 409);
+	assert.equal(response.headers.get('Lock-Token'), null);
+	assert.equal(bucket.objects.get('.__sidecar__/file.txt.json').bodyText, sidecarPayload);
+	assert.equal(bucket.objects.get('file.txt').customMetadata.lock_records, undefined);
 });
 
 test('UNLOCK ignores legacy lock when sidecar has different token', async () => {
@@ -1925,7 +2593,7 @@ test('UNLOCK ignores legacy lock when sidecar has different token', async () => 
 	assert.ok(objectLocks.some((lock) => lock.token === LOCK_DETAIL_SAMPLE.token));
 });
 
-test('UNLOCK ignores stale sidecar for file paths', async () => {
+test('UNLOCK of a legacy file lock cannot repurpose a same-name directory sidecar', async () => {
 	const fileLock = { ...LOCK_DETAIL_SAMPLE, token: 'file-token' };
 	const sidecarPayload = serializeDirectorySidecar({ kind: 'directory', locks: [LOCK_DETAIL_SAMPLE] });
 	const bucket = createTrackingBucket([
@@ -1941,22 +2609,54 @@ test('UNLOCK ignores stale sidecar for file paths', async () => {
 
 	const response = await handleUnlock(request, bucket);
 
-	assert.equal(response.status, 204);
-	const updatedObject = bucket.objects.get('file.txt');
-	assert.ok(updatedObject);
-	const sidecar = bucket.objects.get('.__sidecar__/file.txt.json');
-	assert.ok(sidecar);
-	const parsed = parseResourceSidecar(sidecar.bodyText);
-	assert.ok(parsed);
-	assert.equal(parsed.kind, 'file');
-	assert.equal(parsed.locks, undefined);
-	assert.equal(
-		bucket.operations.put.some((entry) => entry.key === '.__sidecar__/file.txt.json'),
-		true,
-	);
+	assert.equal(response.status, 409);
+	assert.equal(bucket.objects.get('file.txt').customMetadata.lock_records, JSON.stringify([fileLock]));
+	assert.equal(bucket.objects.get('.__sidecar__/file.txt.json').bodyText, sidecarPayload);
 	const deleteResponse = await handleDelete(new Request('http://example.com/file.txt', { method: 'DELETE' }), bucket);
-	assert.equal(deleteResponse.status, 204);
+	assert.equal(deleteResponse.status, 423);
 });
+
+for (const [method, depth, status] of [
+	['PROPFIND', 'infinity', 207],
+	['COPY', '0', 201],
+	['COPY', 'infinity', 201],
+	['MOVE', 'infinity', 201],
+	['DELETE', 'infinity', 204],
+]) {
+	test(`${method} Depth ${depth} reads only the required sidecars under a custom prefix`, async () => {
+		const config = resolveSidecarConfig({ SIDECAR_PREFIX: '.meta' });
+		const bucket = createTrackingBucket(
+			['a', 'a/k', 'ab', 'a.json'].map((path) =>
+				createObject(getDirectorySidecarKey(path, config), {
+					bodyText: serializeDirectorySidecar({ kind: 'directory', props: SIDE_CAR_PROPS }),
+				}),
+			),
+		);
+		const list = bucket.list;
+		const prefixes = [];
+		bucket.list = async (options) => {
+			prefixes.push(options.prefix);
+			return list(options);
+		};
+		const headers = { Depth: depth };
+		if (method === 'COPY' || method === 'MOVE') headers.Destination = 'http://example.com/z/';
+		const response = await dispatchHandler(new Request('http://example.com/a/', { method, headers }), bucket, config);
+		assert.equal(response.status, status);
+		assert.ok(!prefixes.includes('.meta/a'));
+		assert.equal(prefixes.includes('.meta/a/'), depth !== '0');
+		assert.ok(bucket.objects.has('.meta/ab.json'));
+		assert.ok(bucket.objects.has('.meta/a.json.json'));
+		const keepSource = method === 'COPY' || method === 'PROPFIND';
+		assert.equal(bucket.objects.has('.meta/a.json'), keepSource);
+		assert.equal(bucket.objects.has('.meta/a/k.json'), keepSource);
+		if (headers.Destination) {
+			assert.deepEqual(parseDirectorySidecar(bucket.objects.get('.meta/z.json').bodyText).props, SIDE_CAR_PROPS);
+			assert.equal(bucket.objects.has('.meta/z/k.json'), depth !== '0');
+		} else if (method === 'PROPFIND') {
+			assert.match(await response.text(), /<href>\/a\/k\/<\/href>/);
+		}
+	});
+}
 
 test('COPY Depth 0 from implicit directory does not report success', async () => {
 	const bucket = createTrackingBucket([createObject('source/readme.txt', { bodyText: 'new' })]);
@@ -1974,6 +2674,204 @@ test('COPY Depth 0 from implicit directory does not report success', async () =>
 	assert.equal(bucket.objects.has('.__sidecar__/dest.json'), false);
 	assert.equal(bucket.objects.has('dest'), false);
 });
+
+test('COPY Depth 0 from an implicit source preserves an existing collection and all its contents', async () => {
+	const bucket = createTrackingBucket([
+		createObject('source/readme.txt', { bodyText: 'new' }),
+		createObject('dest/keep.txt', { bodyText: 'original' }),
+		createObject('.__sidecar__/dest.json', { bodyText: serializeDirectorySidecar({ kind: 'directory' }) }),
+	]);
+	const response = await handleCopy(
+		new Request('http://example.com/source/', { method: 'COPY', headers: { Destination: '/dest/', Depth: '0' } }),
+		bucket,
+	);
+	assert.equal(response.status, 404);
+	assert.deepEqual(bucket.operations, { put: [], delete: [] });
+	assert.equal(bucket.objects.get('dest/keep.txt')?.bodyText, 'original');
+});
+
+for (const [method, handler] of [
+	['COPY', handleCopy],
+	['MOVE', handleMove],
+]) {
+	test(`${method} rejects ambiguous trailing slash keys before overwrite`, async () => {
+		const bucket = createTrackingBucket(['src/foo', 'src/foo/', 'dest/keep'].map((key) => createObject(key)));
+		const response = await handler(
+			new Request('http://example.com/src/', { method, headers: { Destination: '/dest/' } }),
+			bucket,
+		);
+		assert.equal(response.status, 409);
+		assert.deepEqual(bucket.operations, { put: [], delete: [] });
+	});
+
+	test(`${method} cannot overwrite a file through a collection Destination URI`, async () => {
+		for (const source of ['src', 'src/']) {
+			const bucket = createTrackingBucket([
+				createObject(source === 'src' ? 'src' : 'src/child'),
+				createObject('dest', { bodyText: 'keep' }),
+			]);
+			const response = await handler(
+				new Request(`http://example.com/${source}`, { method, headers: { Destination: '/dest/?q=1' } }),
+				bucket,
+			);
+			assert.equal(response.status, 409);
+			assert.deepEqual(bucket.operations, { put: [], delete: [] });
+		}
+	});
+}
+
+test('file MOVE records cleanup intent before replacing a legacy collection and removes it on success', async () => {
+	const bucket = createTrackingBucket([
+		createObject('src', { bodyText: 'new' }),
+		createObject('dest', { customMetadata: { resourcetype: '<collection />' } }),
+		createObject('dest/child', { bodyText: 'old' }),
+		createObject('.__sidecar__/dest.json', { bodyText: serializeDirectorySidecar({ kind: 'directory' }) }),
+	]);
+	const move = () =>
+		handleMove(new Request('http://example.com/src', { method: 'MOVE', headers: { Destination: '/dest' } }), bucket);
+	const put = bucket.put;
+	bucket.put = async () => {
+		throw new Error('PUT failed');
+	};
+	await assert.rejects(move(), /PUT failed/);
+	assert.deepEqual(bucket.operations.delete, []);
+	bucket.put = put;
+	assert.equal((await move()).status, 204);
+	assert.deepEqual([...bucket.objects.keys()], ['dest']);
+	assert.equal(bucket.objects.get('dest').bodyText, 'new');
+});
+
+test('file MOVE with lost target PUT confirmation cannot forget cleanup on retry', async () => {
+	const bucket = createTrackingBucket([
+		createObject('src', { bodyText: 'new' }),
+		createObject('dest', { customMetadata: { resourcetype: '<collection />' } }),
+		createObject('dest/child', { bodyText: 'old' }),
+	]);
+	const config = { sidecarPrefix: '.private/meta' };
+	const move = (store) =>
+		handleMove(
+			new Request('http://example.com/src', {
+				method: 'MOVE',
+				headers: { Destination: '/dest' },
+			}),
+			store,
+			config,
+		);
+	const put = bucket.put;
+	bucket.put = async (key, ...args) => {
+		const result = await put(key, ...args);
+		if (key === 'dest') throw new Error('lost acknowledgement');
+		return result;
+	};
+	await assert.rejects(move(bucket), /lost acknowledgement/);
+	assert.deepEqual(bucket.operations.delete, []);
+	const retry = createTrackingBucket([...bucket.objects.values()]);
+	assert.equal((await move(retry)).status, 409);
+	assert.deepEqual(retry.operations, { put: [], delete: [] });
+	assert.equal(retry.objects.get('src')?.bodyText, 'new');
+	assert.equal(retry.objects.get('dest')?.bodyText, 'new');
+	assert.equal(retry.objects.get('dest/child')?.bodyText, 'old');
+});
+
+test('file MOVE keeps the source if cleanup of the replaced collection fails', async () => {
+	const bucket = createTrackingBucket([
+		createObject('src', { bodyText: 'new' }),
+		createObject('dest', { customMetadata: { resourcetype: '<collection />' } }),
+		createObject('dest/child', { bodyText: 'old' }),
+	]);
+	const remove = bucket.delete;
+	bucket.delete = async (keys) => {
+		if ([].concat(keys).includes('dest/child')) throw new Error('cleanup failed');
+		await remove(keys);
+	};
+	await assert.rejects(
+		handleMove(new Request('http://example.com/src', { method: 'MOVE', headers: { Destination: '/dest' } }), bucket),
+		/cleanup failed/,
+	);
+	assert.equal(bucket.objects.get('src')?.bodyText, 'new');
+	assert.equal(bucket.objects.get('dest')?.bodyText, 'new');
+	assert.equal(bucket.objects.get('dest/child')?.bodyText, 'old');
+	const retry = createTrackingBucket([...bucket.objects.values()]);
+	const move = (headers = {}) =>
+		handleMove(
+			new Request('http://example.com/src', {
+				method: 'MOVE',
+				headers: { Destination: '/dest', ...headers },
+			}),
+			retry,
+		);
+	assert.equal((await move({ Overwrite: 'F' })).status, 412);
+	assert.equal((await move()).status, 409);
+	assert.deepEqual(retry.operations, { put: [], delete: [] });
+	assert.equal(retry.objects.get('src')?.bodyText, 'new');
+	assert.equal(retry.objects.get('dest')?.bodyText, 'new');
+	assert.equal(retry.objects.get('dest/child')?.bodyText, 'old');
+});
+
+test('file MOVE keeps old target on failed PUT', async () => {
+	const bucket = createTrackingBucket(['src', 'dest'].map((key) => createObject(key, { bodyText: key })));
+	bucket.put = async () => {
+		throw new Error('write failed');
+	};
+	await assert.rejects(
+		handleMove(new Request('http://example.com/src', { method: 'MOVE', headers: { Destination: '/dest' } }), bucket),
+		/write failed/,
+	);
+	assert.equal(bucket.objects.get('dest')?.bodyText, 'dest');
+	assert.equal(bucket.objects.get('src')?.bodyText, 'src');
+});
+
+for (const [method, handler] of [
+	['COPY', handleCopy],
+	['MOVE', handleMove],
+]) {
+	test(`${method} collection preserves legacy file properties under a same-name directory sidecar`, async () => {
+		const props = JSON.stringify(CUSTOM_DEAD_PROPERTY);
+		const bucket = createTrackingBucket([
+			createObject('src/item', { bodyText: 'file', customMetadata: { [CUSTOM_DEAD_PROPERTY_KEY]: props } }),
+			createObject('.__sidecar__/src/item.json', {
+				bodyText: serializeDirectorySidecar({ kind: 'directory', props: SIDE_CAR_PROPS }),
+			}),
+		]);
+		const response = await handler(
+			new Request('http://example.com/src/', { method, headers: { Destination: '/dest/' } }),
+			bucket,
+		);
+		assert.equal(response.status, 201);
+		assert.equal(bucket.objects.get('dest/item').customMetadata[CUSTOM_DEAD_PROPERTY_KEY], props);
+		assert.deepEqual(
+			parseDirectorySidecar(bucket.objects.get('.__sidecar__/dest/item.json').bodyText).props,
+			SIDE_CAR_PROPS,
+		);
+	});
+}
+
+for (const [method, handler] of [
+	['COPY', handleCopy],
+	['MOVE', handleMove],
+]) {
+	test(`${method} preserves the old collection when the first file PUT fails`, async () => {
+		const bucket = createTrackingBucket([
+			createObject('src/item', { bodyText: 'new' }),
+			createObject('dest/item', { bodyText: 'old' }),
+			createObject('dest/other', { bodyText: 'keep' }),
+			createObject('.__sidecar__/dest.json', {
+				bodyText: serializeDirectorySidecar({ kind: 'directory', props: SIDE_CAR_PROPS }),
+			}),
+		]);
+		bucket.put = async () => {
+			throw new Error('write failed');
+		};
+		await assert.rejects(
+			handler(new Request('http://example.com/src/', { method, headers: { Destination: '/dest/' } }), bucket),
+			/write failed/,
+		);
+		assert.deepEqual(bucket.operations.delete, []);
+		assert.equal(bucket.objects.get('src/item')?.bodyText, 'new');
+		assert.equal(bucket.objects.get('dest/item')?.bodyText, 'old');
+		assert.equal(bucket.objects.get('dest/other')?.bodyText, 'keep');
+	});
+}
 
 test('COPY preserves implicit directories without creating sidecars', async () => {
 	const bucket = createTrackingBucket([createObject('docs/readme.txt', { bodyText: 'hello' })]);
@@ -2010,21 +2908,128 @@ test('COPY treats sidecar-only destination as existing', async () => {
 	assert.ok(bucket.objects.has('dest/readme.txt'));
 });
 
-test('file COPY ignores implicit destination for overwrite checks', async () => {
-	const bucket = createTrackingBucket([createObject('dest/readme.txt', { bodyText: 'existing' })]);
-	const request = new Request('http://example.com/source.txt', {
-		method: 'COPY',
-		headers: {
-			Destination: 'http://example.com/dest/',
-			Overwrite: 'F',
-		},
+for (const [method, handler] of [
+	['COPY', handleCopy],
+	['MOVE', handleMove],
+]) {
+	const source = createObject('source.txt', { bodyText: 'new' });
+	const child = createObject('dest/readme.txt', { bodyText: 'existing' });
+	const sidecar = createObject('.__sidecar__/dest.json', {
+		bodyText: serializeDirectorySidecar({ kind: 'directory', props: SIDE_CAR_PROPS }),
 	});
-	bucket.objects.set('source.txt', createObject('source.txt', { bodyText: 'new' }));
+	const marker = createObject('dest', { customMetadata: { resourcetype: '<collection />' } });
+	const send = (bucket, destination, headers) =>
+		handler(
+			new Request('http://example.com/source.txt', { method, headers: { Destination: destination, ...headers } }),
+			bucket,
+		);
 
-	const response = await handleCopy(request, bucket);
+	test(`file ${method} replaces only a pristine empty MKCOL after writing the target`, async () => {
+		for (const headers of [{ Overwrite: 'T' }, {}]) {
+			const bucket = createTrackingBucket([source]);
+			const mkcol = new Request('http://example.com/dest/', { method: 'MKCOL' });
+			assert.equal((await handleMkcol(mkcol, bucket)).status, 201);
+			bucket.operations.put.length = 0;
+			assert.equal((await send(bucket, '/dest/', { Overwrite: 'F' })).status, 412);
+			assert.deepEqual(bucket.operations, { put: [], delete: [] });
+			const remove = bucket.delete;
+			bucket.delete = async (keys) => {
+				assert.equal(bucket.objects.get('dest')?.bodyText, 'new');
+				if ([keys].flat().includes(sidecar.key)) assert.ok(bucket.objects.has(source.key));
+				if ([keys].flat().includes(source.key)) assert.ok(!bucket.objects.has(sidecar.key));
+				await remove(keys);
+			};
+			const response = await send(bucket, '/dest/', headers);
+			assert.equal(response.status, 204);
+			assert.equal(response.headers.has('Location'), false);
+			assert.equal(bucket.objects.get('dest').bodyText, 'new');
+			assert.equal(bucket.objects.has(source.key), method === 'COPY');
+			assert.equal(bucket.objects.has(sidecar.key), false);
+			assert.equal(bucket.objects.has('.__sidecar__/source.txt/.move-pending'), false);
+			if (method === 'COPY')
+				assert.deepEqual(
+					bucket.operations.put.map(({ key }) => key),
+					['dest'],
+				);
+		}
+	});
 
-	assert.equal(response.status, 201);
-});
+	test(`file ${method} does not discard extra or inconsistent MKCOL data or hidden descendants`, async () => {
+		const body = serializeDirectorySidecar({ kind: 'directory', uploaded: source.uploaded });
+		const directory = (bodyText, inline = bodyText, custom = {}, httpMetadata = {}) =>
+			createObject(sidecar.key, {
+				bodyText,
+				customMetadata: { [SIDECAR_INLINE_METADATA_KEY]: inline, ...custom },
+				httpMetadata,
+			});
+		for (const entries of [
+			[createObject(sidecar.key, { bodyText: body })],
+			[directory(body.replace('2024', '2023'), body)],
+			[directory(body.replace('.000Z', 'Z'))],
+			[directory(body.replace('}', ',"unknown":1}'))],
+			[directory(body.replace('}', ',"locks":[]}'))],
+			[directory(body, body, { extra: 'keep' })],
+			[directory(body, body, {}, { contentLanguage: 'zh' })],
+			[directory(body), child],
+			[directory(body), createObject('.__sidecar__/dest/sub.json', { bodyText: body })],
+			[directory(body), createObject('.__sidecar__/dest/.move-pending')],
+			[directory(body), createObject('.__sidecar__/dest/.file-removed')],
+		]) {
+			const bucket = createTrackingBucket([source, ...entries]);
+			assert.equal((await send(bucket, '/dest/', { Overwrite: 'T' })).status, 409, JSON.stringify(entries));
+			assert.deepEqual(bucket.operations, { put: [], delete: [] });
+		}
+	});
+
+	test(`file ${method} retains the source when empty MKCOL cleanup fails`, async () => {
+		const bucket = createTrackingBucket([source]);
+		await handleMkcol(new Request('http://example.com/dest/', { method: 'MKCOL' }), bucket);
+		bucket.delete = async (keys) => {
+			assert.deepEqual([keys].flat(), [sidecar.key]);
+			throw new Error('sidecar cleanup failed');
+		};
+		await assert.rejects(send(bucket, '/dest/', {}), /sidecar cleanup failed/);
+		assert.equal(bucket.objects.get('dest')?.bodyText, 'new');
+		assert.ok(bucket.objects.has(sidecar.key));
+		assert.ok(bucket.objects.has(source.key));
+		assert.equal(bucket.objects.has('.__sidecar__/source.txt/.move-pending'), method === 'MOVE');
+		if (method === 'MOVE') {
+			const retry = createTrackingBucket([...bucket.objects.values()]);
+			assert.equal((await send(retry, '/dest', {})).status, 409);
+			assert.deepEqual(retry.operations, { put: [], delete: [] });
+		}
+	});
+
+	for (const [headers, status] of [
+		[{ Overwrite: 'F' }, 412],
+		[{ Overwrite: 'T' }, 409],
+		[{}, 409],
+	]) {
+		test(`file ${method} preserves an existing collection URI with Overwrite ${headers.Overwrite ?? 'omitted'}`, async () => {
+			for (const existing of [[child], [sidecar], [sidecar, child], [marker, child]]) {
+				const bucket = createTrackingBucket([source, ...existing]);
+				const response = await send(bucket, 'http://example.com/dest/?q=1', headers);
+				assert.equal(response.status, status, existing[0].key);
+				assert.deepEqual(bucket.operations, { put: [], delete: [] });
+				assert.deepEqual([...bucket.objects.values()], [source, ...existing]);
+			}
+		});
+	}
+
+	test(`file ${method} without a trailing slash can still shadow a virtual directory`, async () => {
+		for (const existing of [[child], [sidecar], [sidecar, child]]) {
+			for (const overwrite of ['F', 'T']) {
+				const bucket = createTrackingBucket([source, ...existing]);
+				const response = await send(bucket, '/dest', { Overwrite: overwrite });
+				assert.equal(response.status, 201);
+				assert.equal(response.headers.get('Location'), '/dest');
+				assert.equal(bucket.objects.get('dest').bodyText, 'new');
+				assert.equal(bucket.objects.has('source.txt'), method === 'COPY');
+				for (const object of existing) assert.deepEqual(bucket.objects.get(object.key), object);
+			}
+		}
+	});
+}
 
 test('file COPY accepts a destination under a sidecar-backed parent collection', async () => {
 	const bucket = createTrackingBucket();
@@ -2070,22 +3075,6 @@ test('file COPY rejects stale If-Unmodified-Since when overwriting an existing d
 
 	assert.equal(response.status, 412);
 	assert.equal(bucket.objects.get('dest.txt')?.bodyText, 'old');
-});
-
-test('file MOVE ignores implicit destination for overwrite checks', async () => {
-	const bucket = createTrackingBucket([createObject('dest/readme.txt', { bodyText: 'existing' })]);
-	const request = new Request('http://example.com/source.txt', {
-		method: 'MOVE',
-		headers: {
-			Destination: 'http://example.com/dest/',
-			Overwrite: 'F',
-		},
-	});
-	bucket.objects.set('source.txt', createObject('source.txt', { bodyText: 'new' }));
-
-	const response = await handleMove(request, bucket);
-
-	assert.equal(response.status, 201);
 });
 
 test('file MOVE accepts a destination under a sidecar-backed parent collection', async () => {
@@ -2135,77 +3124,6 @@ test('file MOVE rejects stale If-Unmodified-Since for the source file', async ()
 	assert.equal(bucket.objects.has('dest.txt'), false);
 });
 
-test('file MOVE does not delete implicit destination before transfer', async () => {
-	const bucket = createTrackingBucket([createObject('dest/readme.txt', { bodyText: 'existing' })]);
-	const request = new Request('http://example.com/source.txt', {
-		method: 'MOVE',
-		headers: {
-			Destination: 'http://example.com/dest/',
-		},
-	});
-	bucket.objects.set('source.txt', createObject('source.txt', { bodyText: 'new' }));
-
-	const response = await handleMove(request, bucket);
-
-	assert.equal(response.status, 201);
-	assert.ok(bucket.objects.has('dest'));
-	assert.equal(bucket.objects.has('dest/readme.txt'), true);
-});
-
-test('file COPY ignores sidecar-backed destination for overwrite checks', async () => {
-	const bucket = createTrackingBucket([
-		createObject('.__sidecar__/dest.json', { bodyText: serializeDirectorySidecar({ kind: 'directory' }) }),
-	]);
-	const request = new Request('http://example.com/source.txt', {
-		method: 'COPY',
-		headers: {
-			Destination: 'http://example.com/dest/',
-			Overwrite: 'F',
-		},
-	});
-	bucket.objects.set('source.txt', createObject('source.txt', { bodyText: 'new' }));
-
-	const response = await handleCopy(request, bucket);
-
-	assert.equal(response.status, 201);
-});
-
-test('file MOVE ignores sidecar-backed destination for overwrite checks', async () => {
-	const bucket = createTrackingBucket([
-		createObject('.__sidecar__/dest.json', { bodyText: serializeDirectorySidecar({ kind: 'directory' }) }),
-	]);
-	const request = new Request('http://example.com/source.txt', {
-		method: 'MOVE',
-		headers: {
-			Destination: 'http://example.com/dest/',
-			Overwrite: 'F',
-		},
-	});
-	bucket.objects.set('source.txt', createObject('source.txt', { bodyText: 'new' }));
-
-	const response = await handleMove(request, bucket);
-
-	assert.equal(response.status, 201);
-});
-
-test('file MOVE does not delete sidecar-backed destination before transfer', async () => {
-	const bucket = createTrackingBucket([
-		createObject('.__sidecar__/dest.json', { bodyText: serializeDirectorySidecar({ kind: 'directory' }) }),
-	]);
-	const request = new Request('http://example.com/source.txt', {
-		method: 'MOVE',
-		headers: {
-			Destination: 'http://example.com/dest/',
-		},
-	});
-	bucket.objects.set('source.txt', createObject('source.txt', { bodyText: 'new' }));
-
-	const response = await handleMove(request, bucket);
-
-	assert.equal(response.status, 201);
-	assert.ok(bucket.objects.has('.__sidecar__/dest.json'));
-});
-
 test('MOVE preserves implicit directories without creating sidecars', async () => {
 	const bucket = createTrackingBucket([createObject('docs/readme.txt', { bodyText: 'hello' })]);
 	const request = new Request('http://example.com/docs/', {
@@ -2249,6 +3167,7 @@ test('COPY migrates legacy directory markers to sidecars', async () => {
 	assert.ok(sidecar);
 	assert.deepStrictEqual(parseDirectorySidecar(sidecar.bodyText), {
 		kind: 'directory',
+		uploaded: bucket.objects.get('docs').uploaded,
 		props: { [DEAD_PROPERTY_KEY]: DISPLAYNAME_PROPERTY },
 	});
 	assert.ok(bucket.objects.has('docs'));
@@ -2287,6 +3206,7 @@ test('MOVE transfers sidecars and cleans legacy markers', async () => {
 	assert.ok(sidecar);
 	assert.deepStrictEqual(parseDirectorySidecar(sidecar.bodyText), {
 		kind: 'directory',
+		uploaded: new Date('2024-01-01T00:00:00.000Z'),
 		props: { [DEAD_PROPERTY_KEY]: DISPLAYNAME_PROPERTY },
 	});
 	assert.equal(bucket.objects.has('archive'), false);
@@ -2623,6 +3543,124 @@ test('MOVE file transfers props and lock roots in destination file sidecar and c
 	assert.equal(bucket.objects.get('dest.txt').customMetadata[DEAD_PROPERTY_KEY], undefined);
 });
 
+for (const [method, handler, body] of [
+	['DELETE', handleDelete],
+	['MOVE', handleMove],
+	['COPY', handleCopy],
+	[
+		'PROPPATCH',
+		handleProppatch,
+		'<propertyupdate xmlns="DAV:"><set><prop><displayname>X</displayname></prop></set></propertyupdate>',
+	],
+	[
+		'LOCK',
+		handleLock,
+		'<lockinfo xmlns="DAV:"><lockscope><exclusive/></lockscope><locktype><write/></locktype></lockinfo>',
+	],
+	['UNLOCK', handleUnlock],
+]) {
+	test(`${method} with a trailing slash does not mutate a file`, async () => {
+		const headers = { Destination: '/out' };
+		const objects = [createObject('item', { bodyText: 'unique' })];
+		if (method === 'UNLOCK') {
+			headers['Lock-Token'] = `<urn:uuid:${LOCK_DETAIL_SAMPLE.token}>`;
+			objects.push(
+				createObject('.__sidecar__/item.json', {
+					bodyText: serializeResourceSidecar({ kind: 'file', locks: [LOCK_DETAIL_SAMPLE] }),
+				}),
+			);
+		}
+		const bucket = createTrackingBucket(objects);
+		const request = new Request('http://example.com/item/', { method, headers, body });
+		assert.equal((await handler(request, bucket)).status, 404);
+		for (const object of objects) assert.deepEqual(bucket.objects.get(object.key), object);
+		assert.equal(bucket.objects.has('out'), false);
+		assert.equal(bucket.objects.has('.__sidecar__/item.json'), method === 'UNLOCK');
+	});
+}
+
+for (const [method, handler] of [
+	['DELETE', handleDelete],
+	['MOVE', handleMove],
+]) {
+	test(`replaying file ${method} cannot expand to a newly revealed collection`, async () => {
+		for (const kind of ['empty', 'implicit', 'nonempty']) {
+			const directory = serializeDirectorySidecar({ kind: 'directory', props: SIDE_CAR_PROPS });
+			const bucket = createTrackingBucket([
+				createObject('item', { bodyText: 'unique' }),
+				...(kind === 'implicit' ? [] : [createObject('.meta/item.json', { bodyText: directory })]),
+				...(kind === 'empty' ? [] : [createObject('item/child', { bodyText: 'keep' })]),
+			]);
+			const run = (store, path, destination = '/out') =>
+				handler(
+					new Request(`http://example.com/${path}`, {
+						method,
+						headers: method === 'MOVE' ? { Destination: destination } : {},
+					}),
+					store,
+					{ sidecarPrefix: '.meta' },
+				);
+			assert.equal((await run(bucket, 'item')).status, method === 'MOVE' ? 201 : 204);
+			const retry = createTrackingBucket([...bucket.objects.values()]);
+			assert.equal((await run(retry, 'item')).status, 409, kind);
+			assert.deepEqual(retry.operations, { put: [], delete: [] });
+			if (method === 'MOVE') assert.equal(retry.objects.get('out')?.bodyText, 'unique');
+			if (kind !== 'implicit') assert.equal(retry.objects.get('.meta/item.json')?.bodyText, directory);
+			if (kind !== 'empty') assert.equal(retry.objects.get('item/child')?.bodyText, 'keep');
+			assert.equal((await run(retry, 'item/', '/folder/')).status, method === 'MOVE' ? 201 : 204);
+			const expected = method === 'MOVE' ? ['out'] : [];
+			if (method === 'MOVE' && kind !== 'implicit') expected.push('.meta/folder.json');
+			if (method === 'MOVE' && kind !== 'empty') expected.push('folder/child');
+			assert.deepEqual([...retry.objects.keys()].sort(), expected.sort());
+		}
+	});
+
+	test(`${method} of a file reveals the same-name directory with its original metadata`, async () => {
+		const bodyText = serializeDirectorySidecar({ kind: 'directory', props: SIDE_CAR_PROPS });
+		const bucket = createTrackingBucket([
+			createObject('item', { bodyText: 'file' }),
+			createObject('.__sidecar__/item.json', { bodyText }),
+		]);
+		const response = await handler(
+			new Request('http://example.com/item', { method, headers: method === 'MOVE' ? { Destination: '/new' } : {} }),
+			bucket,
+		);
+		assert.equal(response.status, method === 'MOVE' ? 201 : 204);
+		assert.equal(bucket.objects.has('item'), false);
+		assert.equal(bucket.objects.get('.__sidecar__/item.json')?.bodyText, bodyText);
+		assert.equal(
+			(
+				await handlePropfind(
+					new Request('http://example.com/item/', { method: 'PROPFIND', headers: { Depth: '0' } }),
+					bucket,
+				)
+			).status,
+			207,
+		);
+	});
+}
+
+for (const [method, handler] of [
+	['COPY', handleCopy],
+	['MOVE', handleMove],
+]) {
+	test(`file ${method} refuses to replace a directory sidecar with file metadata`, async () => {
+		const bucket = createTrackingBucket([
+			createObject('src', { bodyText: 'content' }),
+			createObject('.__sidecar__/src.json', {
+				bodyText: serializeResourceSidecar({ kind: 'file', props: SIDE_CAR_PROPS }),
+			}),
+			createObject('.__sidecar__/dest.json', { bodyText: serializeDirectorySidecar({ kind: 'directory' }) }),
+		]);
+		const response = await handler(
+			new Request('http://example.com/src', { method, headers: { Destination: '/dest' } }),
+			bucket,
+		);
+		assert.equal(response.status, 409);
+		assert.deepEqual(bucket.operations, { put: [], delete: [] });
+	});
+}
+
 test('DELETE file removes its file sidecar', async () => {
 	const sidecarPayload = serializeResourceSidecar({
 		kind: 'file',
@@ -2768,7 +3806,7 @@ test('PROPFIND Depth infinity scans objects and sidecars recursively and merges 
 		),
 		createObject('.__sidecar__/empty.json', inlineSidecar({ kind: 'directory' })),
 		createObject('.__sidecar__/orphan.txt.json', inlineSidecar({ kind: 'file' })),
-		createObject('.__sidecar__/nested/orphan.json', { bodyText: JSON.stringify({ kind: 'directory' }) }),
+		createObject('.__sidecar__/nested/orphan.json', inlineSidecar({ kind: 'directory' })),
 	].sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
 	const bucket = createListingBucket(objects);
 	const listCalls = [];
@@ -2808,6 +3846,8 @@ test('PROPFIND Depth infinity scans objects and sidecars recursively and merges 
 		'/docs/deep/file.txt',
 		'/docs/stale.txt',
 		'/empty/',
+		'/nested/',
+		'/nested/orphan/',
 	]) {
 		assert.match(body, new RegExp(`<href>${href.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}</href>`));
 	}
@@ -2819,9 +3859,258 @@ test('PROPFIND Depth infinity scans objects and sidecars recursively and merges 
 	assert.match(body, /StaleLegacy/);
 	assert.equal(body.includes('StaleDir'), false);
 	assert.equal(body.includes('.__sidecar__'), false);
-	assert.equal(body.includes('/nested/'), false);
 	assert.equal(body.includes('/orphan.txt'), false);
 });
+
+for (const depth of ['1', 'infinity']) {
+	test(`PROPFIND Depth ${depth} bounds legacy reads and merges mixed sidecars in listing order`, async () => {
+		const directory = '{"kind":"directory"}';
+		const names = Array.from({ length: 17 }, (_, index) => `dir-${String(index).padStart(2, '0')}`);
+		const objects = names.map((name, index) =>
+			createObject(getDirectorySidecarKey(name), {
+				bodyText: directory,
+				customMetadata: index === 2 ? { [SIDECAR_INLINE_METADATA_KEY]: directory } : {},
+			}),
+		);
+		objects.splice(1, 0, createObject(getDirectorySidecarKey('dir-00/child'), { bodyText: directory }));
+		objects.push(
+			createObject(getDirectorySidecarKey('orphan'), { bodyText: '{"kind":"file"}' }),
+			createObject(getDirectorySidecarKey('orphan/empty'), { bodyText: directory }),
+		);
+		const bucket = createListingBucket(objects);
+		const get = bucket.get;
+		let active = 0;
+		let peak = 0;
+		const reads = [];
+		bucket.get = async (key) => {
+			reads.push(key);
+			peak = Math.max(peak, ++active);
+			if (reads.length % 2) await new Promise((resolve) => setImmediate(resolve));
+			active--;
+			return get(key);
+		};
+		const response = await handlePropfind(
+			new Request('http://example.com/', { method: 'PROPFIND', headers: { Depth: depth } }),
+			bucket,
+		);
+		assert.equal(response.status, 207);
+		assert.ok(peak > 1 && peak <= 6, `peak: ${peak}`);
+		if (depth === 'infinity') names.splice(1, 0, 'dir-00/child');
+		names.push('orphan');
+		if (depth === 'infinity') names.push('orphan/empty');
+		assert.deepEqual(
+			Array.from((await response.text()).matchAll(/<href>\/(.*?)<\/href>/g), (match) => match[1]),
+			['', ...names.map((name) => `${name}/`)],
+		);
+		assert.deepEqual(
+			reads,
+			[...names.filter((name) => name !== 'dir-02'), ...(depth === '1' ? ['orphan/empty'] : [])].map((name) =>
+				getDirectorySidecarKey(name),
+			),
+		);
+	});
+
+	test(`PROPFIND Depth ${depth} drains outstanding reads and stops on a legacy sidecar error`, async () => {
+		const bucket = createListingBucket(
+			Array.from({ length: 20 }, (_, index) => createObject(getDirectorySidecarKey(`dir-${index}`))),
+		);
+		let started = 0;
+		let completed = 0;
+		bucket.get = async () => {
+			if (++started === 2) throw new Error('legacy body unavailable');
+			await new Promise((resolve) => setImmediate(resolve));
+			completed++;
+			return null;
+		};
+		await assert.rejects(
+			handlePropfind(new Request('http://example.com/', { method: 'PROPFIND', headers: { Depth: depth } }), bucket),
+			/legacy body unavailable/,
+		);
+		assert.ok(started <= 6, `started: ${started}`);
+		assert.equal(completed, started - 1);
+	});
+
+	for (const sidecars of [false, true]) {
+		test(`PROPFIND Depth ${depth} stops at the last ${sidecars ? 'sidecar' : 'object'} page`, async () => {
+			const bucket = createListingBucket(
+				['first', 'last'].map((name) =>
+					sidecars
+						? createObject(getDirectorySidecarKey(name), { bodyText: '{"kind":"directory"}' })
+						: createObject(name),
+				),
+			);
+			const list = bucket.list;
+			const cursors = [];
+			bucket.list = async (options) => {
+				if (options.prefix !== (sidecars ? `${DEFAULT_SIDECAR_PREFIX}/` : '')) return list(options);
+				cursors.push(options.cursor);
+				assert.ok(cursors.length <= 2, 'repeated the final page');
+				const { objects } = await list(options);
+				return options.cursor === undefined
+					? { objects: objects.slice(0, 1), truncated: true, cursor: 'next' }
+					: { objects: objects.slice(1), truncated: false };
+			};
+			const response = await handlePropfind(
+				new Request('http://example.com/', { method: 'PROPFIND', headers: { Depth: depth } }),
+				bucket,
+			);
+			assert.equal(response.status, 207);
+			assert.deepEqual(cursors, [undefined, 'next']);
+			const xml = await response.text();
+			assert.equal(xml.match(/<response>/g).length, 3);
+			assert.match(xml, /<href>\/first\/?<\/href>/);
+			assert.match(xml, /<href>\/last\/?<\/href>/);
+		});
+	}
+}
+
+for (const depth of ['1', 'infinity']) {
+	for (const sidecars of [false, true]) {
+		test(`PROPFIND Depth ${depth} aborts on the 5001st visible ${sidecars ? 'sidecar' : 'object'} without rendering`, async () => {
+			const bucket = createListingBucket([]);
+			const prefix = sidecars ? `${DEFAULT_SIDECAR_PREFIX}/` : '';
+			const payload = serializeDirectorySidecar({ kind: 'directory' });
+			let pages = 0;
+			let rendered = 0;
+			bucket.list = async (options) => {
+				if (sidecars && options.prefix === '') return { objects: [], truncated: false };
+				assert.equal(options.prefix, prefix);
+				assert.ok(++pages <= 6, 'fetched another page after reaching the cap');
+				const objects = Array.from({ length: pages === 6 ? 1 : 1000 }, (_, i) => {
+					const name = `${pages}-${i}`;
+					const object = sidecars
+						? createObject(getDirectorySidecarKey(name), { customMetadata: { [SIDECAR_INLINE_METADATA_KEY]: payload } })
+						: createObject(name);
+					object.uploaded.toISOString = () => {
+						rendered++;
+						return '2024-01-01T00:00:00.000Z';
+					};
+					return object;
+				});
+				return { objects, truncated: true, cursor: String(pages) };
+			};
+			const response = await handlePropfind(
+				new Request('http://example.com/', { method: 'PROPFIND', headers: { Depth: depth } }),
+				bucket,
+			);
+			assert.equal(response.status, 507);
+			assert.equal(pages, 6);
+			assert.equal(rendered, 0);
+		});
+	}
+}
+
+test('shallow GET and PROPFIND hide only strict ancestors backed solely by the internal tree', async () => {
+	const sidecarPrefix = '.private/nested/meta';
+	const internal = createObject(`${sidecarPrefix}/a.json`, { bodyText: '{"kind":"file"}' });
+	for (const [extra, expected] of [
+		[[], false],
+		[[createObject('.private/nested/public/file')], true],
+		[[createObject(`${sidecarPrefix}/.private/nested.json`, { bodyText: '{"kind":"directory"}' })], true],
+	]) {
+		const bucket = createListingBucket([createObject('.private/user'), internal, ...extra]);
+		for (const method of ['GET', 'PROPFIND']) {
+			const req = new Request('http://example.com/.private/', { method, headers: { Depth: '1' } });
+			const handler = method === 'GET' ? handleGet : handlePropfind;
+			const res = await handler(req, bucket, { sidecarPrefix });
+			assert.equal(res.status, method === 'GET' ? 200 : 207);
+			const text = await res.text();
+			assert.ok(text.includes('/.private/user'));
+			assert.equal(text.includes('/.private/nested/'), expected, method);
+		}
+	}
+});
+
+test('an ancestor probe skips the internal subtree but follows pagination to a real sibling', async () => {
+	const bucket = createListingBucket([
+		createObject('.private/meta/file.json', { bodyText: '{"kind":"file"}' }),
+		createObject('other/file'),
+	]);
+	const list = bucket.list;
+	const prefixes = [];
+	bucket.list = async (options) => {
+		prefixes.push(options.prefix);
+		if (options.prefix !== '.private/') return list(options);
+		assert.equal(options.delimiter, '/');
+		return options.cursor === 'next'
+			? { objects: [createObject('.private/visible')], truncated: false }
+			: { objects: [], delimitedPrefixes: ['.private/meta/'], truncated: true, cursor: 'next' };
+	};
+	const res = await handleGet(new Request('http://example.com/'), bucket, { sidecarPrefix: '.private/meta' });
+	assert.match(await res.text(), /\/\.private\//);
+	assert.deepEqual(prefixes, ['', '.private/', '.private/', '.private/meta/']);
+});
+
+test('a multi-segment sidecar prefix does not use up a visible slot at the PROPFIND cap', async () => {
+	const sidecarPrefix = '.private/meta';
+	const objects = Array.from({ length: 5000 }, (_, i) => createObject(`file-${i}`));
+	objects.push(
+		createObject('.private/meta/file-0.json', { customMetadata: { [SIDECAR_INLINE_METADATA_KEY]: '{"kind":"file"}' } }),
+	);
+	const list = () =>
+		handlePropfind(
+			new Request('http://example.com/', {
+				method: 'PROPFIND',
+				headers: { Depth: '1' },
+				body: '<propfind xmlns="DAV:"><prop><getetag/></prop></propfind>',
+			}),
+			createListingBucket(objects),
+			{ sidecarPrefix },
+		);
+	const res = await list();
+	assert.equal(res.status, 207);
+	const xml = await res.text();
+	assert.equal(xml.match(/<response>/g).length, 5001);
+	assert.ok(!xml.includes('/.private/'));
+	objects.push(createObject('.private/visible'));
+	assert.equal((await list()).status, 507);
+});
+
+test('PROPFIND Depth 1 counts unique visible resources, not raw objects, prefixes or file sidecars', async () => {
+	const objects = Array.from({ length: 5000 }, (_, i) => createObject(`file-${i}`));
+	objects.push(
+		createObject('file-0/shadowed'),
+		createObject('.__sidecar__/missing.json', { bodyText: '{"kind":"file"}' }),
+	);
+	const response = await handlePropfind(
+		new Request('http://example.com/', {
+			method: 'PROPFIND',
+			headers: { Depth: '1' },
+			body: '<propfind xmlns="DAV:"><prop><getetag/></prop></propfind>',
+		}),
+		createListingBucket(objects),
+	);
+	assert.equal(response.status, 207);
+	assert.equal((await response.text()).match(/<response>/g).length, 5001);
+});
+
+for (const depth of ['1', 'infinity']) {
+	test(`PROPFIND Depth ${depth} counts inferred ancestors and stops before the page after entry 5001`, async () => {
+		const objects = Array.from({ length: depth === '1' ? 4999 : 4997 }, (_, i) => createObject(`file-${i}`));
+		const leaf = createObject(getDirectorySidecarKey('p/deep/empty'), { bodyText: '{"kind":"directory"}' });
+		objects.push(leaf);
+		for (const overflow of [false, true]) {
+			if (overflow) objects.push(createObject('extra'));
+			const bucket = createListingBucket(objects);
+			const list = bucket.list;
+			bucket.list = async (options) => {
+				if (!overflow || !options.prefix || options.delimiter) return list(options);
+				assert.equal(options.cursor, undefined, 'fetched past the visible entry cap');
+				return { objects: [leaf], truncated: true, cursor: 'past-limit' };
+			};
+			const response = await handlePropfind(
+				new Request('http://example.com/', {
+					method: 'PROPFIND',
+					headers: { Depth: depth },
+					body: '<propfind xmlns="DAV:"><prop><getetag/></prop></propfind>',
+				}),
+				bucket,
+			);
+			assert.equal(response.status, overflow ? 507 : 207);
+			if (!overflow) assert.equal((await response.text()).match(/<response>/g).length, 5001);
+		}
+	});
+}
 
 test('PROPFIND Depth infinity returns 507 past the entry cap', async () => {
 	const objects = [];

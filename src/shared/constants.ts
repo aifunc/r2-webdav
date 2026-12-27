@@ -14,7 +14,6 @@ export const LOCK_METADATA_KEYS = [
 	'lock_root',
 	'lock_records',
 ];
-export const INTERNAL_DELETE_FORWARD_HEADERS = ['If', 'Lock-Token'] as const;
 export const RAW_XML_DAV_PROPERTIES = new Set(['resourcetype', 'supportedlock', 'lockdiscovery']);
 export const DAV_NAMESPACE = 'DAV:';
 export const DEAD_PROPERTY_PREFIX = 'dead_property:';

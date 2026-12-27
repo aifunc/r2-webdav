@@ -1,4 +1,3 @@
-import { DEAD_PROPERTY_PREFIX } from '../../shared/constants';
 import {
 	acquireResourceMutationGuard,
 	createGuardAwareBucket,
@@ -12,8 +11,6 @@ import {
 	normalizeLockToken,
 	parseTimeout,
 	getPreservedCustomMetadata,
-	getRequestLockTokensForTarget,
-	stripLockMetadata,
 	upsertLockDetails,
 	withLockMetadata,
 	readLockState,
@@ -26,6 +23,7 @@ import {
 	makeResourcePath,
 } from '../../domain/path';
 import { hasCollectionResourceOrImplicit, rewriteStoredObject } from '../../domain/storage';
+import { createRequestReadCacheBucket } from '../../domain/request-cache';
 import { DEFAULT_SIDECAR_CONFIG } from '../../shared/sidecar';
 import type { DirectorySidecar, LockDetails, SidecarConfig } from '../../shared/types';
 import {
@@ -33,31 +31,28 @@ import {
 	legacyMarkerToSidecar,
 	readLegacyDirectoryMarker,
 	readLegacyFileSidecar,
-	readResourceSidecarState,
+	stripLocksAndDeadProperties,
 	updateDirectorySidecar,
 	updateFileSidecar,
 } from '../../domain/directories';
 import { createTextResponse, normalizeDepthHeader, readXmlBodyWithLimit, xmlResponse } from '../responses';
 import { getLockDiscovery, parseLockRequest } from '../xml';
 
-function stripDirectoryMetadata(customMetadata: Record<string, string> | undefined): Record<string, string> {
-	let metadata = stripLockMetadata(customMetadata);
-	for (const key of Object.keys(metadata)) {
-		if (key.startsWith(DEAD_PROPERTY_PREFIX)) {
-			delete metadata[key];
-		}
-	}
-	return metadata;
-}
-
-export async function handleLock(
+async function withLockGuard(
 	request: Request,
 	bucket: R2Bucket,
-	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
-	mutationGuard?: DurableObjectNamespace,
+	sidecarConfig: SidecarConfig,
+	mutationGuard: DurableObjectNamespace | undefined,
+	handler: (request: Request, bucket: R2Bucket, sidecarConfig: SidecarConfig, guardPath: string) => Promise<Response>,
 ): Promise<Response> {
 	let resourcePath = makeResourcePath(request);
-	let guard = await acquireResourceMutationGuard(bucket, resourcePath, sidecarConfig, mutationGuard);
+	// 子路径可以引用祖先的 infinity 锁。预读只决定守卫范围；取得守卫后重新验证令牌和实际存储路径。
+	let hint =
+		resourcePath && (request.headers.has('If') || request.headers.has('Lock-Token'))
+			? await findMatchingLock(request, bucket, resourcePath, sidecarConfig)
+			: null;
+	let guardPath = hint?.resourcePath ?? resourcePath;
+	let guard = await acquireResourceMutationGuard(bucket, guardPath, sidecarConfig, mutationGuard);
 	if (guard === 'unavailable') {
 		return createTextResponse('unavailable');
 	}
@@ -68,9 +63,13 @@ export async function handleLock(
 		await guard.release();
 		return createTextResponse('unavailable');
 	}
-	let guardedBucket = createGuardAwareBucket(bucket, guard);
+	let guardedBucket = createRequestReadCacheBucket(createGuardAwareBucket(bucket, guard));
 	try {
-		return await acquireLock(request, guardedBucket, sidecarConfig);
+		if (resourcePath && hasTrailingSlashPath(request)) {
+			let object = await guardedBucket.head(resourcePath);
+			if (object && !isCollectionObject(object)) return createTextResponse('notFound');
+		}
+		return await handler(request, guardedBucket, sidecarConfig, guardPath);
 	} catch (error) {
 		if (error instanceof LockMutationGuardLostError) {
 			return createTextResponse('unavailable');
@@ -81,7 +80,21 @@ export async function handleLock(
 	}
 }
 
-async function acquireLock(request: Request, bucket: R2Bucket, sidecarConfig: SidecarConfig): Promise<Response> {
+export function handleLock(
+	request: Request,
+	bucket: R2Bucket,
+	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
+	mutationGuard?: DurableObjectNamespace,
+): Promise<Response> {
+	return withLockGuard(request, bucket, sidecarConfig, mutationGuard, acquireLock);
+}
+
+async function acquireLock(
+	request: Request,
+	bucket: R2Bucket,
+	sidecarConfig: SidecarConfig,
+	guardPath: string,
+): Promise<Response> {
 	let resourcePath = makeResourcePath(request);
 	let rawDepthHeader = request.headers.get('Depth');
 	let depthHeader = rawDepthHeader === null ? null : normalizeDepthHeader(rawDepthHeader);
@@ -92,7 +105,6 @@ async function acquireLock(request: Request, bucket: R2Bucket, sidecarConfig: Si
 		return createTextResponse('badRequest');
 	}
 
-	let { timeout, expiresAt } = parseTimeout(request.headers.get('Timeout'));
 	let body = await readXmlBodyWithLimit(request);
 	if (body === null) {
 		return createTextResponse('payloadTooLarge');
@@ -104,83 +116,43 @@ async function acquireLock(request: Request, bucket: R2Bucket, sidecarConfig: Si
 	}
 	let requestedScope: LockDetails['scope'] = parsedLockRequest?.scope ?? 'exclusive';
 	let owner = parsedLockRequest?.owner;
+	let refreshTarget = isRefreshRequest ? await findMatchingLock(request, bucket, resourcePath, sidecarConfig) : null;
+	let lockState = refreshTarget ?? (await readLockState(bucket, resourcePath, sidecarConfig));
+	let resource = lockState.resource;
+	let sidecarExists = lockState.sidecarExists;
+	let isDirectoryTarget = resource
+		? isCollectionObject(resource)
+		: sidecarExists ||
+			(!isRefreshRequest && (await hasCollectionResourceOrImplicit(bucket, resourcePath, sidecarConfig)));
+	let createsFile = !isRefreshRequest && !resource && !isDirectoryTarget && !hasTrailingSlashPath(request);
 	let lockResponse = await assertLockPermission(request, bucket, resourcePath, sidecarConfig, {
-		ignoreSharedLocksOnTarget: body !== '' && requestedScope === 'shared',
+		acquire: isRefreshRequest ? undefined : requestedScope,
+		membership: createsFile ? 'always' : undefined,
 	});
 	if (lockResponse !== null) {
 		return lockResponse;
 	}
 
-	let refreshTarget = isRefreshRequest ? await findMatchingLock(request, bucket, resourcePath, sidecarConfig) : null;
-	let lockState = await readLockState(bucket, resourcePath, sidecarConfig);
-	let resource = lockState.resource;
+	if (isRefreshRequest && !refreshTarget) return createTextResponse('badRequest');
+	if (refreshTarget && refreshTarget.resourcePath !== guardPath) return createTextResponse('preconditionFailed');
+	if (refreshTarget) resourcePath = refreshTarget.resourcePath;
 	let existingLock = refreshTarget?.lockDetails;
 	let sidecarKey = lockState.sidecarKey;
-	let sidecarExists = lockState.sidecarExists;
-	let sidecarLocks = lockState.sidecarLocks;
-	let objectLocks = lockState.objectLocks;
-	let currentLocks = lockState.locks;
-	let requestLockTokens = getRequestLockTokensForTarget(request, resource, resourcePath, resource);
-	if (refreshTarget !== null) {
-		resource = refreshTarget.resource;
-		if (refreshTarget.sidecarKey !== null) {
-			sidecarKey = refreshTarget.sidecarKey;
-			objectLocks = [];
-			let refreshSidecarState = await readResourceSidecarState(bucket, refreshTarget.sidecarKey);
-			sidecarExists = refreshSidecarState.exists;
-			sidecarLocks = refreshSidecarState.sidecar?.locks ?? [];
-			currentLocks = sidecarLocks;
+	if (resource === null && !isRefreshRequest) {
+		let parentPath = getParentPath(resourcePath);
+		if (!(await hasCollectionResourceOrImplicit(bucket, parentPath, sidecarConfig))) {
+			return createTextResponse('conflict');
 		}
-		requestLockTokens = getRequestLockTokensForTarget(request, resource, resourcePath, resource);
-	}
-	let isFileResource = resource !== null && !isCollectionObject(resource);
-	let isCollectionRequest = hasTrailingSlashPath(request) || (resource === null && sidecarExists);
-	let isDirectoryTarget =
-		!isFileResource &&
-		((resource !== null && isCollectionObject(resource)) ||
-			(resource === null &&
-				isCollectionRequest &&
-				(sidecarExists || (await hasCollectionResourceOrImplicit(bucket, resourcePath, sidecarConfig)))));
-	if (
-		refreshTarget === null &&
-		isRefreshRequest &&
-		resource !== null &&
-		currentLocks.length > 0 &&
-		!currentLocks.some((currentLock) => requestLockTokens.tokens.includes(currentLock.token))
-	) {
-		return createTextResponse('locked');
-	}
-	if (isRefreshRequest && refreshTarget === null) {
-		return createTextResponse('badRequest');
-	}
-
-	if (resource === null) {
-		if (isRefreshRequest) {
-			if (refreshTarget === null && !sidecarExists) {
-				return createTextResponse('badRequest');
-			}
-		} else {
-			let parentPath = getParentPath(resourcePath);
-			let parentExists = await hasCollectionResourceOrImplicit(bucket, parentPath, sidecarConfig);
-			if (!parentExists) {
-				return createTextResponse('conflict');
-			}
-
-			if (!sidecarExists && !hasTrailingSlashPath(request)) {
-				await bucket.put(resourcePath, new Uint8Array(), {
-					customMetadata: {},
-				});
-				resource = await bucket.head(resourcePath);
-				currentLocks = [];
-				isDirectoryTarget = false;
-			}
+		if (createsFile) {
+			resource = await bucket.put(resourcePath, new Uint8Array(), { onlyIf: { etagDoesNotMatch: '*' } });
+			if (!resource) return createTextResponse('conflict');
 		}
 	}
 
 	if (resource === null && !isDirectoryTarget) {
 		return createTextResponse('notFound');
 	}
-	if (existingLock === undefined && hasLockScopeConflict(currentLocks, requestedScope)) {
+	if (existingLock === undefined && hasLockScopeConflict(lockState.locks, requestedScope)) {
 		return createTextResponse('locked');
 	}
 
@@ -189,18 +161,10 @@ async function acquireLock(request: Request, bucket: R2Bucket, sidecarConfig: Si
 		let legacy = resource ? readLegacyDirectoryMarker(resource.customMetadata) : undefined;
 		baseSidecar = legacy ? legacyMarkerToSidecar(legacy) : { kind: 'directory' };
 		sidecarKey = getDirectorySidecarKey(resourcePath, sidecarConfig);
-		sidecarLocks = baseSidecar.locks ?? [];
-		sidecarExists = true;
-		currentLocks = sidecarLocks;
 	}
 
-	let depth: LockDetails['depth'];
-	if (existingLock !== undefined && depthHeader === null && isRefreshRequest) {
-		depth = existingLock.depth;
-	} else {
-		let resourceType = resource?.customMetadata?.resourcetype ?? (isDirectoryTarget ? '<collection />' : undefined);
-		depth = determineLockDepth(resourceType, depthHeader);
-	}
+	let resourceType = resource?.customMetadata?.resourcetype ?? (isDirectoryTarget ? '<collection />' : undefined);
+	let depth = existingLock?.depth ?? determineLockDepth(resourceType, depthHeader);
 
 	if (existingLock === undefined && depth === 'infinity') {
 		// RFC 4918 §9.10.3：深度无限的新锁覆盖全部成员；任一后代已有锁时必须整体失败，
@@ -216,18 +180,17 @@ async function acquireLock(request: Request, bucket: R2Bucket, sidecarConfig: Si
 		}
 	}
 
+	// 续期时 resourcePath 已指向确认过的锁根，历史记录可能缺失或误填 root。
+	let root = getResourceHref(resourcePath, isDirectoryTarget);
 	let lockDetails: LockDetails = {
 		token: existingLock?.token ?? crypto.randomUUID(),
 		owner: owner ?? existingLock?.owner,
 		scope: existingLock?.scope ?? requestedScope,
 		depth,
-		timeout,
-		expiresAt,
-		root:
-			existingLock?.root ??
-			getResourceHref(resource?.key ?? resourcePath, resource ? isCollectionObject(resource) : true),
+		...parseTimeout(request.headers.get('Timeout')),
+		root,
 	};
-	let writtenLocks = upsertLockDetails(currentLocks, lockDetails, existingLock);
+	let writtenLocks: LockDetails[] = [];
 	if (isDirectoryTarget) {
 		if (sidecarKey === null) {
 			return createTextResponse('notFound');
@@ -238,13 +201,14 @@ async function acquireLock(request: Request, bucket: R2Bucket, sidecarConfig: Si
 			// 短路而绕过 etag 重试的重读，后写覆盖先写、破坏排他锁完整性。
 			let base = currentExists ? (currentSidecar ?? { kind: 'directory' as const }) : (baseSidecar ?? undefined);
 			if (base === undefined) {
-				return createTextResponse('notFound');
+				return createTextResponse(existingLock ? 'preconditionFailed' : 'notFound');
 			}
 			let locks = base.locks ?? [];
 			if (existingLock === undefined && hasLockScopeConflict(locks, requestedScope)) {
 				return createTextResponse('locked');
 			}
 			let nextLocks = upsertLockDetails(locks, lockDetails, existingLock);
+			if (!nextLocks) return createTextResponse('preconditionFailed');
 			writtenLocks = nextLocks;
 			return {
 				...base,
@@ -261,7 +225,7 @@ async function acquireLock(request: Request, bucket: R2Bucket, sidecarConfig: Si
 			await rewriteStoredObject(
 				bucket,
 				resource.key,
-				stripDirectoryMetadata(resource.customMetadata),
+				stripLocksAndDeadProperties(resource.customMetadata),
 				resource.httpMetadata,
 			);
 		}
@@ -279,6 +243,7 @@ async function acquireLock(request: Request, bucket: R2Bucket, sidecarConfig: Si
 				return createTextResponse('locked');
 			}
 			let nextLocks = upsertLockDetails(locks, lockDetails, existingLock);
+			if (!nextLocks) return createTextResponse('preconditionFailed');
 			writtenLocks = nextLocks;
 			return {
 				...base,
@@ -292,51 +257,30 @@ async function acquireLock(request: Request, bucket: R2Bucket, sidecarConfig: Si
 	}
 
 	return xmlResponse(
-		`<?xml version="1.0" encoding="utf-8"?>\n<prop xmlns="DAV:"><lockdiscovery>${getLockDiscovery(writtenLocks)}</lockdiscovery></prop>`,
+		`<?xml version="1.0" encoding="utf-8"?>\n<prop xmlns="DAV:"><lockdiscovery>${getLockDiscovery(writtenLocks, root)}</lockdiscovery></prop>`,
 		existingLock ? 200 : 201,
 		{
 			'Lock-Token': `<urn:uuid:${lockDetails.token}>`,
-			...(existingLock
-				? {}
-				: {
-						Location: getResourceHref(resource?.key ?? resourcePath, resource ? isCollectionObject(resource) : true),
-					}),
+			...(existingLock ? {} : { Location: root }),
 		},
 	);
 }
 
-export async function handleUnlock(
+export function handleUnlock(
 	request: Request,
 	bucket: R2Bucket,
 	sidecarConfig: SidecarConfig = DEFAULT_SIDECAR_CONFIG,
 	mutationGuard?: DurableObjectNamespace,
 ): Promise<Response> {
-	let resourcePath = makeResourcePath(request);
-	let guard = await acquireResourceMutationGuard(bucket, resourcePath, sidecarConfig, mutationGuard);
-	if (guard === 'unavailable') {
-		return createTextResponse('unavailable');
-	}
-	if (guard === null) {
-		return createTextResponse('locked');
-	}
-	if (guard.isLost()) {
-		await guard.release();
-		return createTextResponse('unavailable');
-	}
-	let guardedBucket = createGuardAwareBucket(bucket, guard);
-	try {
-		return await unlockResource(request, guardedBucket, sidecarConfig);
-	} catch (error) {
-		if (error instanceof LockMutationGuardLostError) {
-			return createTextResponse('unavailable');
-		}
-		throw error;
-	} finally {
-		await guard.release();
-	}
+	return withLockGuard(request, bucket, sidecarConfig, mutationGuard, unlockResource);
 }
 
-async function unlockResource(request: Request, bucket: R2Bucket, sidecarConfig: SidecarConfig): Promise<Response> {
+async function unlockResource(
+	request: Request,
+	bucket: R2Bucket,
+	sidecarConfig: SidecarConfig,
+	guardPath: string,
+): Promise<Response> {
 	let resourcePath = makeResourcePath(request);
 	let lockState = await readLockState(bucket, resourcePath, sidecarConfig);
 	let resource = lockState.resource;
@@ -364,7 +308,7 @@ async function unlockResource(request: Request, bucket: R2Bucket, sidecarConfig:
 	let normalizedToken = normalizeLockToken(lockToken);
 	// 锁由 token 标识（RFC 4918 §9.11），可能在祖先（infinity）而非 request path；按 token 定位实际存储位置移除。
 	let matching = await findMatchingLock(request, bucket, resourcePath, sidecarConfig);
-	if (matching === null) {
+	if (!matching || matching.resourcePath !== guardPath || matching.lockDetails.token !== normalizedToken) {
 		return createTextResponse('conflict');
 	}
 
@@ -405,7 +349,7 @@ async function unlockResource(request: Request, bucket: R2Bucket, sidecarConfig:
 			await rewriteStoredObject(
 				bucket,
 				matching.resource.key,
-				stripDirectoryMetadata(matching.resource.customMetadata),
+				stripLocksAndDeadProperties(matching.resource.customMetadata),
 				matching.resource.httpMetadata,
 			);
 		}

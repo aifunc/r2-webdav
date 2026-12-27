@@ -1,4 +1,4 @@
-import { assertLockPermission, stripLockMetadata } from '../../domain/locks';
+import { assertLockPermission } from '../../domain/locks';
 import {
 	getDirectorySidecarKey,
 	legacyMarkerToSidecar,
@@ -6,28 +6,18 @@ import {
 	readFileSidecarState,
 	readLegacyDirectoryMarker,
 	readLegacyFileSidecar,
+	stripLocksAndDeadProperties,
 	updateDirectorySidecar,
 	updateFileSidecar,
 } from '../../domain/directories';
 import { hasTrailingSlashPath, isCollectionObject, makeResourcePath } from '../../domain/path';
 import { hasCollectionResourceOrImplicit, rewriteStoredObject } from '../../domain/storage';
-import { DEAD_PROPERTY_PREFIX } from '../../shared/constants';
 import { DEFAULT_SIDECAR_CONFIG } from '../../shared/sidecar';
 import type { DeadProperty, DirectorySidecar, FileSidecar, SidecarConfig } from '../../shared/types';
 import { getDeadPropertyKey, parseProppatchRequest } from '../xml';
 import { createTextResponse, readXmlBodyWithLimit, xmlResponse } from '../responses';
 import { appendPropstatProperties, isProtectedProperty, renderProppatchResponse } from './property-shared';
-import { assertIfMatch, assertUnmodifiedSince, buildResourceVersionHeaders } from '../http/shared';
-
-function stripDirectoryMetadata(customMetadata: Record<string, string> | undefined): Record<string, string> {
-	let metadata = stripLockMetadata(customMetadata);
-	for (const key of Object.keys(metadata)) {
-		if (key.startsWith(DEAD_PROPERTY_PREFIX)) {
-			delete metadata[key];
-		}
-	}
-	return metadata;
-}
+import { buildResourceVersionHeaders, checkPreconditions } from '../http/shared';
 
 export async function handleProppatch(
 	request: Request,
@@ -46,11 +36,11 @@ export async function handleProppatch(
 		readDirectorySidecarState(bucket, sidecarKey),
 		readFileSidecarState(bucket, sidecarKey),
 	]);
-	let preconditionResponse = assertIfMatch(request, object);
-	if (preconditionResponse !== null) {
-		return preconditionResponse;
-	}
-	preconditionResponse = assertUnmodifiedSince(request, object);
+	let isFileResource = object !== null && !isCollectionObject(object);
+	let isDirectory = object
+		? isCollectionObject(object)
+		: sidecarResult.exists || (await hasCollectionResourceOrImplicit(bucket, resourcePath, sidecarConfig));
+	let preconditionResponse = checkPreconditions(request, object, isDirectory);
 	if (preconditionResponse !== null) {
 		return preconditionResponse;
 	}
@@ -64,14 +54,7 @@ export async function handleProppatch(
 		return createTextResponse('badRequest');
 	}
 
-	let isFileResource = object !== null && !isCollectionObject(object);
-	let isCollectionRequest = hasTrailingSlashPath(request) || (object === null && sidecarResult.exists);
-	let isDirectory =
-		!isFileResource &&
-		((object !== null && isCollectionObject(object)) ||
-			(object === null &&
-				isCollectionRequest &&
-				(sidecarResult.exists || (await hasCollectionResourceOrImplicit(bucket, resourcePath, sidecarConfig)))));
+	if (isFileResource && hasTrailingSlashPath(request)) return createTextResponse('notFound');
 	if (!isDirectory && object === null) {
 		return createTextResponse('notFound');
 	}
@@ -160,7 +143,7 @@ export async function handleProppatch(
 				await rewriteStoredObject(
 					bucket,
 					object.key,
-					stripDirectoryMetadata(object.customMetadata),
+					stripLocksAndDeadProperties(object.customMetadata),
 					object.httpMetadata,
 				);
 			}

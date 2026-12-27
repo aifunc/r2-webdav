@@ -192,6 +192,31 @@ test('an acquire response past its deadline cannot authorize a PUT before the ti
 	assert.equal(bucket.put.mock.callCount() + bucket.delete.mock.callCount(), 0);
 });
 
+test('LOCK losing its lease after creating a placeholder neither stores a lock nor deletes the file', async (t) => {
+	t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+	const bucket = emptyBucket(t);
+	const calls = [];
+	const namespace = guardNamespace((path, send) => {
+		calls.push(path);
+		return send();
+	});
+	bucket.put.mock.mockImplementationOnce(async (key) => {
+		const file = { key, size: 0, etag: 'created', uploaded: new Date() };
+		t.mock.timers.setTime(120_001);
+		return file;
+	});
+	const request = new Request('https://dav/file', { method: 'LOCK', body: lockBody });
+	const response = await dispatchHandler(request, bucket, undefined, namespace);
+	assert.equal(response.status, 503);
+	assert.equal(response.headers.has('Lock-Token'), false);
+	assert.deepEqual(
+		bucket.put.mock.calls.map((call) => call.arguments),
+		[['file', new Uint8Array(), { onlyIf: { etagDoesNotMatch: '*' } }]],
+	);
+	assert.equal(bucket.delete.mock.callCount(), 0);
+	assert.deepEqual(calls, ['/acquire', '/release']);
+});
+
 test('a stalled renewal cannot authorize writes after another client acquires the same path', async (t) => {
 	t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
 	const pending = Promise.withResolvers();

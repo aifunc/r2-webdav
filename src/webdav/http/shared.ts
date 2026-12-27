@@ -60,7 +60,7 @@ function matchesTag(value: string, resource: R2Object, weak: boolean): boolean {
 	return (value.match(ENTITY_TAG) ?? []).some((tag) => tag === etag || (weak && tag === `W/${etag}`));
 }
 
-export function assertIfMatch(request: Request, resource: R2Object | null, isCollection = false): Response | null {
+function assertIfMatch(request: Request, resource: R2Object | null, isCollection: boolean): Response | null {
 	let match = request.headers.get('If-Match');
 	// 集合可以没有标记对象；只有通配符按逻辑存在性匹配，具体标签仍须来自对象。
 	if (match === null || (isCollection && match === '*')) return null;
