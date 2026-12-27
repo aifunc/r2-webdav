@@ -3964,6 +3964,81 @@ for (const depth of ['1', 'infinity']) {
 	}
 }
 
+test('PROPFIND uses small initial buffers for Depth 0 and short listings', async () => {
+	const bucket = createListingBucket([createObject('a'), createObject('b')]);
+	for (const [path, depth] of [
+		['a', '0'],
+		['', '1'],
+	]) {
+		const response = await handlePropfind(
+			new Request(`http://example.com/${path}`, { method: 'PROPFIND', headers: { Depth: depth } }),
+			bucket,
+		);
+		const reader = response.body.getReader();
+		const { value } = await reader.read();
+		assert.ok(value.buffer.byteLength <= 4096, `allocated ${value.buffer.byteLength} bytes`);
+		assert.match(new TextDecoder().decode(value), /<\/multistatus>\s*$/);
+		assert.equal((await reader.read()).done, true);
+	}
+});
+
+test('PROPFIND streams large allprop values on demand and stops rendering when cancelled', async () => {
+	const valueXml = '目录𠮷'.repeat(7000);
+	const bodyText = serializeResourceSidecar({
+		kind: 'file',
+		props: { [CUSTOM_DEAD_PROPERTY_KEY]: { ...CUSTOM_DEAD_PROPERTY, valueXml } },
+	});
+	let rendered = 0;
+	const files = ['a', 'b', 'c'].map((key) => {
+		const object = createObject(key);
+		object.uploaded.toISOString = () => {
+			rendered++;
+			return '2024-01-01T00:00:00.000Z';
+		};
+		return object;
+	});
+	const bucket = createListingBucket([
+		...files,
+		...files.map(({ key }) => createObject(getDirectorySidecarKey(key), { bodyText })),
+		createObject('d', { customMetadata: { [CUSTOM_DEAD_PROPERTY_KEY]: '{broken', lock_records: '[broken' } }),
+	]);
+	async function open(depth) {
+		const response = await handlePropfind(
+			new Request('http://example.com/', { method: 'PROPFIND', headers: { Depth: depth } }),
+			bucket,
+		);
+		assert.equal(response.status, 207);
+		assert.equal(response.headers.get('Content-Type'), 'application/xml; charset=utf-8');
+		assert.equal(rendered, 0);
+		return response.body.getReader();
+	}
+	const reader = await open('1');
+	assert.ok((await reader.read()).value.byteLength <= 32768);
+	await reader.cancel();
+	assert.equal((await reader.read()).done, true);
+	assert.ok(rendered < files.length);
+
+	rendered = 0;
+	const full = await open('infinity');
+	const decoder = new TextDecoder('utf-8', { fatal: true });
+	let xml = '';
+	for (;;) {
+		const { done, value } = await full.read();
+		if (done) break;
+		assert.ok(value.byteLength > 0 && value.byteLength <= 32768);
+		xml += decoder.decode(value, { stream: true });
+	}
+	xml += decoder.decode();
+	assert.equal(rendered, files.length);
+	assert.equal(xml.split(valueXml).length, files.length + 1);
+	assert.match(xml, /^<\?xml .*<multistatus xmlns="DAV:">.*<\/multistatus>\s*$/s);
+	assert.doesNotMatch(xml, /broken/);
+	assert.deepEqual(
+		Array.from(xml.matchAll(/<href>\/(.*?)<\/href>/g), (m) => m[1]),
+		['', 'a', 'b', 'c', 'd'],
+	);
+});
+
 for (const depth of ['1', 'infinity']) {
 	for (const sidecars of [false, true]) {
 		test(`PROPFIND Depth ${depth} aborts on the 5001st visible ${sidecars ? 'sidecar' : 'object'} without rendering`, async () => {

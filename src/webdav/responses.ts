@@ -113,10 +113,52 @@ export async function readXmlBodyWithLimit(request: Request): Promise<string | n
 	return new TextDecoder().decode(bytes);
 }
 
-export function xmlResponse(body: string, status: number = 207, headers: HeadersInit = {}): Response {
+function streamXml(parts: Generator<string>): ReadableStream<Uint8Array> {
+	let encoder = new TextEncoder();
+	let pending = '';
+	// 小响应通常一块即可；长清单从第二次拉取起合并更多条目。
+	let chunkSize = 4096;
+	return new ReadableStream<Uint8Array>(
+		{
+			pull(controller) {
+				let chunk = new Uint8Array(chunkSize);
+				chunkSize = 32 * 1024;
+				let used = 0;
+				while (used < chunk.length) {
+					if (!pending) {
+						let part = parts.next();
+						if (part.done) {
+							if (used) controller.enqueue(chunk.subarray(0, used));
+							controller.close();
+							return;
+						}
+						pending = part.value;
+					}
+					// encodeInto 不拆开 UTF-8 码点；不足以容纳下一个字符时留待下一块。
+					let { read, written } = encoder.encodeInto(pending, chunk.subarray(used));
+					used += written;
+					pending = pending.slice(read);
+					if (pending) break;
+				}
+				controller.enqueue(chunk.subarray(0, used));
+			},
+			cancel() {
+				pending = '';
+				parts.return(undefined);
+			},
+		},
+		{ highWaterMark: 0 },
+	);
+}
+
+export function xmlResponse(
+	body: string | Generator<string>,
+	status: number = 207,
+	headers: HeadersInit = {},
+): Response {
 	let responseHeaders = new Headers(headers);
 	responseHeaders.set('Content-Type', 'application/xml; charset=utf-8');
-	return new Response(body, {
+	return new Response(typeof body === 'string' ? body : streamXml(body), {
 		status,
 		headers: responseHeaders,
 	});

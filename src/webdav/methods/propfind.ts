@@ -182,5 +182,5 @@ export async function handlePropfind(
 	// 反向保存清单引用，按原序逐项弹出，避免慢客户端一直占用已渲染的属性。
 	let remaining = [...entries].reverse();
 	remaining.push({ key: resourcePath, object, isCollection: resolved.isCollection });
-	return xmlResponse([...renderMultiStatus(remaining, propfindRequest, locksFor)].join(''));
+	return xmlResponse(renderMultiStatus(remaining, propfindRequest, locksFor));
 }
