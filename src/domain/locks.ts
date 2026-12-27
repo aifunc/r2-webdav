@@ -6,7 +6,6 @@ import {
 	MUTATION_GUARD_LEASE_MS,
 	VALID_LOCK_DEPTHS,
 } from '../shared/constants';
-import { escapeXml } from '../shared/escape';
 import { DEFAULT_SIDECAR_CONFIG, getSidecarPrefix } from '../shared/sidecar';
 import { getSidecarKey, isSidecarKey, parseInlineResourceSidecar, readResourceSidecarState } from './directories';
 import { decodeResourcePath, getAncestorPaths, getCollectionPrefix, getResourceHref, isCollectionObject } from './path';
@@ -14,7 +13,6 @@ import { listAll } from './storage';
 import type { ResourceSidecarState } from './directories';
 import type { LockDetails, SidecarConfig } from '../shared/types';
 
-const SUPPORTED_LOCK_SCOPES: LockDetails['scope'][] = ['exclusive', 'shared'];
 const LOCK_FAILURE_RESPONSES = {
 	locked: { body: 'Locked', status: 423 },
 	preconditionFailed: { body: 'Precondition Failed', status: 412 },
@@ -49,12 +47,6 @@ const TIMEOUT_PARSERS = [
 		};
 	},
 ];
-
-export function getSupportedLock(): string {
-	return SUPPORTED_LOCK_SCOPES.map(
-		(scope) => `<lockentry><lockscope><${scope} /></lockscope><locktype><write /></locktype></lockentry>`,
-	).join('');
-}
 
 export function determineLockDepth(
 	resourceType: string | undefined,
@@ -171,15 +163,6 @@ export function getLockDetails(customMetadata: Record<string, string> | undefine
 		expiresAt: Number(customMetadata?.[LEGACY_LOCK_METADATA_KEYS.expiresAt] ?? 0),
 		root: customMetadata?.[LEGACY_LOCK_METADATA_KEYS.root] ?? '/',
 	});
-}
-
-function renderActiveLock(lockDetail: LockDetails): string {
-	return `<activelock><locktype><write /></locktype><lockscope><${lockDetail.scope} /></lockscope><depth>${lockDetail.depth}</depth>${lockDetail.owner ? `<owner>${escapeXml(lockDetail.owner)}</owner>` : ''}<timeout>${escapeXml(lockDetail.timeout)}</timeout><locktoken><href>urn:uuid:${escapeXml(lockDetail.token)}</href></locktoken><lockroot><href>${escapeXml(lockDetail.root)}</href></lockroot></activelock>`;
-}
-
-export function getLockDiscovery(lockDetails: LockDetails | LockDetails[]): string {
-	let lockDetailList = Array.isArray(lockDetails) ? lockDetails : [lockDetails];
-	return lockDetailList.map(renderActiveLock).join('');
 }
 
 function hasMatchingLockToken(lockDetails: LockDetails[], requestLockTokens: string[]): boolean {
@@ -608,16 +591,6 @@ export function getRequestLockTokensForTarget(
 
 function getResourcePathFromSidecarKey(key: string, sidecarConfig: SidecarConfig): string {
 	return key.slice(`${getSidecarPrefix(sidecarConfig)}/`.length, -'.json'.length);
-}
-
-export function extractLockOwner(body: string): string | undefined {
-	let owner = body.match(/<owner(?:\s[^>]*)?>([\s\S]*?)<\/owner>/i)?.[1];
-	if (owner === undefined) {
-		return undefined;
-	}
-
-	owner = owner.trim();
-	return owner === '' ? undefined : owner;
 }
 
 export async function assertLockPermission(

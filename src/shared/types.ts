@@ -62,6 +62,7 @@ export type DeadProperty = {
 	localName: string;
 	prefix: string | null;
 	valueXml: string;
+	attributes?: Record<string, string>;
 };
 
 export type PropfindRequest =

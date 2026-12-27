@@ -1,30 +1,76 @@
-import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
-
-import { getLockDetails, getLockDiscovery, getSupportedLock } from '../domain/locks';
+import { getLockDetails } from '../domain/locks';
 import { getResourceHref, isCollectionObject } from '../domain/path';
 import { DAV_NAMESPACE, DEAD_PROPERTY_PREFIX, RAW_XML_DAV_PROPERTIES } from '../shared/constants';
 import { escapeXml } from '../shared/escape';
+import {
+	cleanXmlText,
+	isSafeStoredProperty,
+	parseXmlDocument,
+	readStoredProperty,
+	renderPropertyXml,
+	serializeNodeChildren,
+	XMLNS_NAMESPACE,
+	XML_NAMESPACE,
+} from '../shared/property-xml.js';
 import type { DavProperties, DeadProperty, LockDetails, PropfindRequest, ProppatchOperation } from '../shared/types';
 
 export { escapeXml } from '../shared/escape';
 
+const SUPPORTED_LOCK_XML = ['exclusive', 'shared']
+	.map((scope) => `<lockentry><lockscope><${scope} /></lockscope><locktype><write /></locktype></lockentry>`)
+	.join('');
+
+function containsOnlyText(element: Element): boolean {
+	return Array.from(element.childNodes).every(
+		(node) => node.nodeType === node.TEXT_NODE || node.nodeType === node.CDATA_SECTION_NODE,
+	);
+}
+
+function renderLockOwner(owner: string | undefined): string {
+	if (typeof owner !== 'string' || !owner) return '';
+	// New and old LOCK requests stored serialized children, but older metadata can also contain plain text.
+	// Decode text exactly once. Rebuild a lone DAV:href from its text, never echo arbitrary stored markup.
+	let document = /[<&]/.test(owner) ? parseXmlDocument(`<owner>${owner}</owner>`) : null;
+	if (document?.childNodes.length === 1) {
+		let root = document.documentElement;
+		if (containsOnlyText(root)) return `<owner>${escapeXml(root.textContent ?? '')}</owner>`;
+		if (root.childNodes.length === 1 && root.firstChild?.nodeType === root.ELEMENT_NODE) {
+			let href = root.firstChild as Element;
+			if (
+				href.namespaceURI === DAV_NAMESPACE &&
+				href.localName === 'href' &&
+				containsOnlyText(href) &&
+				Array.from(href.attributes).every((attr) => attr.namespaceURI === XMLNS_NAMESPACE)
+			) {
+				return `<owner><href>${escapeXml(href.textContent ?? '')}</href></owner>`;
+			}
+		}
+	}
+	return `<owner>${escapeXml(cleanXmlText(owner))}</owner>`;
+}
+
+function renderActiveLock(lockDetail: LockDetails): string {
+	return `<activelock><locktype><write /></locktype><lockscope><${lockDetail.scope} /></lockscope><depth>${lockDetail.depth}</depth>${renderLockOwner(lockDetail.owner)}<timeout>${escapeXml(lockDetail.timeout)}</timeout><locktoken><href>urn:uuid:${escapeXml(lockDetail.token)}</href></locktoken><lockroot><href>${escapeXml(lockDetail.root)}</href></lockroot></activelock>`;
+}
+
+export function getLockDiscovery(locks: LockDetails[], localRoot?: string): string {
+	let now = Date.now();
+	let xml = '';
+	for (let lock of locks) {
+		// 旧记录可能仍写着 Infinite；发现时只报告尚未到期的实际剩余秒数。
+		let seconds = Math.ceil((lock.expiresAt - now) / 1000);
+		if (seconds > 0) xml += renderActiveLock({ ...lock, root: localRoot ?? lock.root, timeout: `Second-${seconds}` });
+	}
+	return xml;
+}
+
 const PROPPATCH_ACTIONS = new Set<ProppatchOperation['action']>(['set', 'remove']);
-const MAX_XML_NODE_COUNT = 20_000;
-const MAX_XML_ELEMENT_DEPTH = 64;
-const MAX_XML_ATTRIBUTE_COUNT = 5_000;
-const XML_SERIALIZER = new XMLSerializer();
+const PROPFIND_MODES = new Set(['propname', 'prop', 'allprop']);
+const LOCK_INFO_FIELDS = new Set(['lockscope', 'locktype', 'owner']);
 type DavPropertyResolver = (
 	object: R2Object | null | undefined,
 	context: { isCollection: boolean; resourceKey: string },
 ) => string | undefined;
-const PROPFIND_REQUEST_RESOLVERS: Array<(document: Document) => PropfindRequest | null> = [
-	(document) => (hasChildElement(document.documentElement, 'propname') ? { mode: 'propname' } : null),
-	(document) => {
-		let propElement = findChildElement(document.documentElement, 'prop');
-		return propElement === undefined ? null : getPropfindPropertiesRequest(propElement);
-	},
-	(document) => (hasChildElement(document.documentElement, 'allprop') ? { mode: 'allprop' } : null),
-];
 const DAV_PROPERTY_RESOLVERS = {
 	creationdate: (object) => object?.uploaded.toISOString(),
 	displayname: (_object, context) => getDisplayName(context.resourceKey),
@@ -35,7 +81,7 @@ const DAV_PROPERTY_RESOLVERS = {
 	getlastmodified: (object) => object?.uploaded.toUTCString(),
 	resourcetype: (object) =>
 		object === null || object === undefined ? '<collection />' : (object.customMetadata?.resourcetype ?? ''),
-	supportedlock: () => getSupportedLock(),
+	supportedlock: () => SUPPORTED_LOCK_XML,
 	lockdiscovery: (object, context) =>
 		object === null || object === undefined ? '' : getLockDiscoveryValue(object, context.isCollection),
 } satisfies Record<keyof DavProperties, DavPropertyResolver>;
@@ -52,18 +98,6 @@ function getDisplayName(resourceKey: string): string | undefined {
 	return resourceKey.split('/').pop();
 }
 
-function serializeNodeChildren(node: Node): string | null {
-	let xml = '';
-	try {
-		for (let child = node.firstChild; child !== null; child = child.nextSibling) {
-			xml += XML_SERIALIZER.serializeToString(child, false, undefined, { requireWellFormed: true });
-		}
-	} catch {
-		return null;
-	}
-	return xml;
-}
-
 export function getDeadPropertyKey(namespaceURI: string, localName: string): string {
 	return `${DEAD_PROPERTY_PREFIX}${encodeURIComponent(namespaceURI)}:${encodeURIComponent(localName)}`;
 }
@@ -73,11 +107,12 @@ export function getDeadProperty(
 	namespaceURI: string,
 	localName: string,
 ): DeadProperty | null {
-	let value = metadata?.[getDeadPropertyKey(namespaceURI, localName)];
+	let key = getDeadPropertyKey(namespaceURI, localName);
+	let value = metadata?.[key];
 	if (value === undefined) {
 		return null;
 	}
-	return parseDeadProperty(value);
+	return parseDeadProperty(key, value);
 }
 
 export function getDeadProperties(metadata: Record<string, string> | undefined): DeadProperty[] {
@@ -86,156 +121,72 @@ export function getDeadProperties(metadata: Record<string, string> | undefined):
 	}
 	return Object.entries(metadata)
 		.filter(([key]) => key.startsWith(DEAD_PROPERTY_PREFIX))
-		.flatMap(([, value]) => {
-			let property = parseDeadProperty(value);
+		.flatMap(([key, value]) => {
+			let property = parseDeadProperty(key, value);
 			return property === null ? [] : [property];
 		});
 }
 
-function isDeadProperty(value: Partial<DeadProperty> | null | undefined): value is DeadProperty {
-	return (
-		value !== null &&
-		value !== undefined &&
-		typeof value.namespaceURI === 'string' &&
-		typeof value.localName === 'string' &&
-		(value.prefix === null || typeof value.prefix === 'string') &&
-		typeof value.valueXml === 'string'
-	);
-}
-
-function parseDeadProperty(value: string): DeadProperty | null {
+function parseDeadProperty(key: string, value: string): DeadProperty | null {
 	try {
-		let parsed = JSON.parse(value) as Partial<DeadProperty>;
-		if (!isDeadProperty(parsed)) {
-			return null;
-		}
-		let property = parsed as DeadProperty;
-		return isSafeStoredPropertyValue(property) ? property : null;
+		let property = readStoredProperty(JSON.parse(value));
+		return property && getDeadPropertyKey(property.namespaceURI, property.localName) === key ? property : null;
 	} catch {
 		return null;
 	}
 }
 
-function getQualifiedPropertyName(property: DeadProperty): string {
-	return property.prefix ? `${property.prefix}:${property.localName}` : property.localName;
-}
-
-function getPropertyNamespaceDeclaration(property: DeadProperty): string {
-	if (property.namespaceURI === '') {
-		return ' xmlns=""';
-	}
-	if (property.prefix) {
-		return ` xmlns:${property.prefix}="${escapeXml(property.namespaceURI)}"`;
-	}
-	return ` xmlns="${escapeXml(property.namespaceURI)}"`;
-}
-
-function renderPropertyXml(property: DeadProperty, valueXml: string, isEmpty: boolean = false): string {
-	let qualifiedName = getQualifiedPropertyName(property);
-	let namespaceDeclaration = getPropertyNamespaceDeclaration(property);
-	if (isEmpty) {
-		return `<${qualifiedName}${namespaceDeclaration} />`;
-	}
-	return `<${qualifiedName}${namespaceDeclaration}>${valueXml}</${qualifiedName}>`;
-}
-
 export function renderPropertyElement(property: DeadProperty): string {
-	return renderPropertyXml(property, property.valueXml);
+	return renderPropertyXml(property);
 }
 
 export function renderEmptyPropertyElement(property: DeadProperty): string {
-	return renderPropertyXml(property, '', true);
-}
-
-function hasDavNamespaceDescendant(node: Node): boolean {
-	for (let child = node.firstChild; child !== null; child = child.nextSibling) {
-		if (child.nodeType === child.ELEMENT_NODE) {
-			let element = child as Element;
-			if (element.namespaceURI === DAV_NAMESPACE || hasDavNamespaceDescendant(element)) {
-				return true;
-			}
-		}
-	}
-	return false;
-}
-
-function isSafeStoredPropertyValue(property: DeadProperty): boolean {
-	if (property.valueXml.trim() === '') {
-		return true;
-	}
-	// 旧 metadata 的 valueXml 会原样拼回 PROPFIND；重新解析并拒绝 DAV 命名空间后代，
-	// 防止历史数据注入 <response> 等协议层结构。默认命名空间沿用属性命名空间，
-	// 以覆盖“未加前缀的子元素继承 DAV 默认命名空间”的情况。
-	let namespaceDeclaration = property.namespaceURI === '' ? '' : ` xmlns="${escapeXml(property.namespaceURI)}"`;
-	let document = parseXmlDocument(
-		`<dead-property-value${namespaceDeclaration}>${property.valueXml}</dead-property-value>`,
-	);
-	if (document === null || document.documentElement === null) {
-		return false;
-	}
-	return !hasDavNamespaceDescendant(document.documentElement);
+	return renderPropertyXml(property, true);
 }
 
 function getElementProperty(element: Element): DeadProperty | null {
-	if (element.prefix && (element.namespaceURI === null || element.namespaceURI === '')) {
+	if (element.getElementsByTagNameNS(DAV_NAMESPACE, '*').length) {
 		return null;
 	}
-	// dead property 的 valueXml 会以原始 XML 形式拼回 multistatus 响应；
-	// 拒绝值中包含 DAV: 命名空间的后代元素，防止注入 <response> 等协议层结构（存储型 XML 注入）。
-	if (hasDavNamespaceDescendant(element)) {
-		return null;
+	// Older DAV-prefixed properties may have inherited DAV: for unprefixed children. Make the
+	// absence of a default namespace explicit on new subtrees so they need no legacy exception.
+	if (element.prefix && element.namespaceURI === DAV_NAMESPACE && !element.lookupNamespaceURI('')) {
+		for (let child of getChildElements(element)) {
+			if (!child.hasAttribute('xmlns')) child.setAttributeNS(XMLNS_NAMESPACE, 'xmlns', '');
+		}
 	}
 	let valueXml = serializeNodeChildren(element);
 	if (valueXml === null) {
 		return null;
+	}
+	let attributes: Record<string, string> = Object.create(null);
+	for (let i = 0; i < element.attributes.length; i++) {
+		let attr = element.attributes[i];
+		if (attr.namespaceURI === XMLNS_NAMESPACE) {
+			// Namespace bindings for the element itself are emitted from its expanded name.
+			if (!attr.prefix || attr.localName === element.prefix) continue;
+		} else if (attr.prefix && attr.prefix !== 'xml' && attr.prefix !== element.prefix) {
+			attributes[`xmlns:${attr.prefix}`] = attr.namespaceURI!;
+		}
+		attributes[attr.name] = attr.value;
+	}
+	// The nearest xml:lang applies, including an explicit empty value cancelling inheritance.
+	for (
+		let node = element.parentNode;
+		attributes['xml:lang'] === undefined && node?.nodeType === element.ELEMENT_NODE;
+		node = node.parentNode
+	) {
+		let parent = node as Element;
+		if (parent.hasAttributeNS(XML_NAMESPACE, 'lang'))
+			attributes['xml:lang'] = parent.getAttributeNS(XML_NAMESPACE, 'lang')!;
 	}
 	return {
 		namespaceURI: element.namespaceURI ?? '',
 		localName: element.localName,
 		prefix: element.prefix,
 		valueXml,
+		...(Object.keys(attributes).length ? { attributes } : {}),
 	};
-}
-
-function isWithinXmlBudget(document: Document): boolean {
-	let nodeCount = 0;
-	let attributeCount = 0;
-	let stack: Array<{ node: Node; depth: number }> = [{ node: document, depth: 0 }];
-	while (stack.length > 0) {
-		let { node, depth } = stack.pop()!;
-		nodeCount += 1;
-		if (nodeCount > MAX_XML_NODE_COUNT) {
-			return false;
-		}
-		if (node.nodeType === node.ELEMENT_NODE) {
-			if (depth > MAX_XML_ELEMENT_DEPTH) {
-				return false;
-			}
-			attributeCount += (node as Element).attributes.length;
-			if (attributeCount > MAX_XML_ATTRIBUTE_COUNT) {
-				return false;
-			}
-		}
-		for (let child = node.firstChild; child !== null; child = child.nextSibling) {
-			stack.push({ node: child, depth: node.nodeType === node.ELEMENT_NODE ? depth + 1 : depth });
-		}
-	}
-	return true;
-}
-
-function parseXmlDocument(body: string): Document | null {
-	let errors: string[] = [];
-	let document = new DOMParser({
-		errorHandler: {
-			warning: () => {},
-			error: (message) => errors.push(message),
-			fatalError: (message) => errors.push(message),
-		},
-	}).parseFromString(body, 'application/xml');
-	if (errors.length > 0 || !isWithinXmlBudget(document)) {
-		return null;
-	}
-	return document;
 }
 
 function getChildElements(element: Element): Element[] {
@@ -248,41 +199,19 @@ function getChildElements(element: Element): Element[] {
 	return children;
 }
 
-function hasLocalName(element: Element, name: string): boolean {
-	return element.localName.toLowerCase() === name;
-}
-
-function isDocumentElementNamed(document: Document, name: string): boolean {
-	return document.documentElement !== null && hasLocalName(document.documentElement, name);
-}
-
-function findChildElement(element: Element, name: string): Element | undefined {
-	return getChildElements(element).find((child) => hasLocalName(child, name));
-}
-
-function hasChildElement(element: Element, name: string): boolean {
-	return getChildElements(element).some((child) => hasLocalName(child, name));
+function getDavRoot(body: string, name: string): Element | null {
+	let root = parseXmlDocument(body)?.documentElement;
+	return root?.namespaceURI === DAV_NAMESPACE && root.localName === name ? root : null;
 }
 
 function getChildElementProperties(element: Element): DeadProperty[] | null {
-	let properties = getChildElements(element).map(getElementProperty);
-	return properties.some((property) => property === null) ? null : (properties as DeadProperty[]);
-}
-
-function getPropfindPropertiesRequest(propElement: Element): PropfindRequest | null {
-	let properties = getChildElementProperties(propElement);
-	if (properties === null) {
-		return null;
+	let properties: DeadProperty[] = [];
+	for (let child of getChildElements(element)) {
+		let property = getElementProperty(child);
+		if (!property) return null;
+		properties.push(property);
 	}
-	return {
-		mode: 'prop',
-		properties,
-	};
-}
-
-function isLockElement(element: Element, name: string): boolean {
-	let namespaceURI = element.namespaceURI;
-	return hasLocalName(element, name) && (namespaceURI === DAV_NAMESPACE || !namespaceURI);
+	return properties;
 }
 
 export type ParsedLockRequest = {
@@ -291,26 +220,27 @@ export type ParsedLockRequest = {
 };
 
 export function parseLockRequest(body: string): ParsedLockRequest | null {
-	let document = parseXmlDocument(body);
-	if (document === null || document.documentElement === null || !isLockElement(document.documentElement, 'lockinfo')) {
-		return null;
+	let root = parseXmlDocument(body)?.documentElement;
+	if (root?.localName !== 'lockinfo') return null;
+	// Some legacy clients send a wholly unqualified LOCK. Never mix that syntax with DAV instructions.
+	let namespace = root.namespaceURI ?? '';
+	if (namespace && namespace !== DAV_NAMESPACE) return null;
+	let fields = new Map<string, Element>();
+	for (let field of getChildElements(root)) {
+		if (!LOCK_INFO_FIELDS.has(field.localName)) continue;
+		if ((field.namespaceURI ?? '') !== namespace || fields.has(field.localName)) return null;
+		fields.set(field.localName, field);
 	}
-
-	let root = document.documentElement;
-	let lockscope = getChildElements(root).find((child) => isLockElement(child, 'lockscope'));
-	let locktype = getChildElements(root).find((child) => isLockElement(child, 'locktype'));
-	if (lockscope === undefined || locktype === undefined) {
-		return null;
-	}
-	let scopeElement = getChildElements(lockscope).find(
-		(child) => isLockElement(child, 'shared') || isLockElement(child, 'exclusive'),
-	);
-	let writeElement = getChildElements(locktype).find((child) => isLockElement(child, 'write'));
-	if (scopeElement === undefined || writeElement === undefined) {
-		return null;
-	}
-
-	let ownerElement = getChildElements(root).find((child) => isLockElement(child, 'owner'));
+	let lockscope = fields.get('lockscope');
+	let locktype = fields.get('locktype');
+	if (!lockscope || !locktype) return null;
+	let scopes = getChildElements(lockscope);
+	let types = getChildElements(locktype);
+	if (scopes.length !== 1 || types.length !== 1) return null;
+	if ((scopes[0].namespaceURI ?? '') !== namespace || (types[0].namespaceURI ?? '') !== namespace) return null;
+	let scope = scopes[0].localName;
+	if ((scope !== 'shared' && scope !== 'exclusive') || types[0].localName !== 'write') return null;
+	let ownerElement = fields.get('owner');
 	let owner: string | undefined;
 	if (ownerElement !== undefined) {
 		let serializedOwner = serializeNodeChildren(ownerElement);
@@ -319,55 +249,42 @@ export function parseLockRequest(body: string): ParsedLockRequest | null {
 		}
 		owner = serializedOwner.trim() || undefined;
 	}
-	return {
-		scope: hasLocalName(scopeElement, 'shared') ? 'shared' : 'exclusive',
-		owner,
-	};
+	return { scope, owner };
 }
 
 export function parsePropfindRequest(body: string): PropfindRequest | null {
 	if (body.trim() === '') {
 		return { mode: 'allprop' };
 	}
-	let document = parseXmlDocument(body);
-	if (document === null || !isDocumentElementNamed(document, 'propfind')) {
-		return null;
-	}
-
-	for (const resolveRequest of PROPFIND_REQUEST_RESOLVERS) {
-		let request = resolveRequest(document);
-		if (request !== null) {
-			return request;
-		}
-	}
-
-	return null;
+	let root = getDavRoot(body, 'propfind');
+	if (!root) return null;
+	let modes = getChildElements(root).filter((child) => PROPFIND_MODES.has(child.localName));
+	if (modes.length !== 1 || modes[0].namespaceURI !== DAV_NAMESPACE) return null;
+	let mode = modes[0].localName;
+	if (mode === 'allprop' || mode === 'propname') return { mode };
+	let properties = getChildElementProperties(modes[0]);
+	return properties ? { mode: 'prop', properties } : null;
 }
 
 export function parseProppatchRequest(body: string): { operations: ProppatchOperation[] } | null {
-	let document = parseXmlDocument(body);
-	if (document === null || !isDocumentElementNamed(document, 'propertyupdate')) {
-		return null;
-	}
+	let root = getDavRoot(body, 'propertyupdate');
+	if (!root) return null;
 	let operations: ProppatchOperation[] = [];
-	for (const actionElement of getChildElements(document.documentElement)) {
-		let action = actionElement.localName.toLowerCase() as ProppatchOperation['action'];
-		if (!PROPPATCH_ACTIONS.has(action)) {
-			continue;
-		}
-		let propElement = findChildElement(actionElement, 'prop');
-		if (propElement === undefined) {
-			continue;
-		}
-		for (const propertyElement of getChildElements(propElement)) {
-			let property = getElementProperty(propertyElement);
-			if (property === null) {
-				return null;
-			}
+	for (let actionElement of getChildElements(root)) {
+		let action = actionElement.localName as ProppatchOperation['action'];
+		if (!PROPPATCH_ACTIONS.has(action)) continue;
+		if (actionElement.namespaceURI !== DAV_NAMESPACE) return null;
+		let props = getChildElements(actionElement).filter((child) => child.localName === 'prop');
+		if (props.length !== 1 || props[0].namespaceURI !== DAV_NAMESPACE) return null;
+		let properties = getChildElementProperties(props[0]);
+		if (!properties?.length) return null;
+		for (let property of properties) {
+			// Namespace expansion can push the serialized fragment over a storage/read budget.
+			if (action === 'set' && !isSafeStoredProperty(property)) return null;
 			operations.push({ action, property });
 		}
 	}
-	return { operations };
+	return operations.length ? { operations } : null;
 }
 
 function getLockDiscoveryValue(object: R2Object, isCollection: boolean): string {

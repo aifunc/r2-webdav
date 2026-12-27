@@ -8,7 +8,6 @@ import {
 	determineLockDepth,
 	findMatchingLock,
 	getLockDetails,
-	getLockDiscovery,
 	hasLockScopeConflict,
 	normalizeLockToken,
 	parseTimeout,
@@ -39,7 +38,7 @@ import {
 	updateFileSidecar,
 } from '../../domain/directories';
 import { createTextResponse, normalizeDepthHeader, readXmlBodyWithLimit, xmlResponse } from '../responses';
-import { parseLockRequest } from '../xml';
+import { getLockDiscovery, parseLockRequest } from '../xml';
 
 function stripDirectoryMetadata(customMetadata: Record<string, string> | undefined): Record<string, string> {
 	let metadata = stripLockMetadata(customMetadata);
