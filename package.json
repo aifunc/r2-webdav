@@ -16,7 +16,7 @@
 		"@cloudflare/workers-types": "*",
 		"prettier": "^3.1.1",
 		"typescript": "^5.9.3",
-		"wrangler": "^4.176.0"
+		"wrangler": "^4.177.0"
 	},
 	"type": "module",
 	"dependencies": {
